@@ -1,83 +1,90 @@
 # Plan
 
-Open items and current operational review notes for z2m-hub. Last data review: **2026-05-23 13:14 BST**.
+Open operational work for z2m-hub. Last data review: **2026-11-27 08:10 UTC**. Earlier reviews are in [[reviews]].
 
 ## Latest Data Review
 
-Most recent review of z2m-hub controller logs and PostgreSQL state.
+Production review of the `pi5data` controller journal and TimescaleDB, from **2026-05-23 13:14 BST (12:14 UTC)** inclusive to **2026-11-27 08:10 UTC** exclusive. Times below are UTC.
 
-Review window: production pull from the previous plan timestamp (**2026-04-24 00:31 BST**) through **2026-05-23 13:14 BST**. Evidence came from `pi5data` `z2m-hub` journal entries plus TimescaleDB `multical`, `dhw`, and `dhw_capacity` rows.
+The start uses the previous review's published minute, so a few rows from that minute overlap; counts are for this window, not cumulative totals.
 
-Evidence:
-- Controller logs show motion lighting remained active: **251** dark-enough motion ON sequences, **703** timer resets while lights were already on, **126** timer expiries, **125** manual-off suppressions, and **6533** too-bright skips.
-- PostgreSQL-backed DHW state stayed live: `dhw` had **87827** rows from **2026-04-24 07:33:40 BST** through **2026-05-23 13:14:20 BST**; `remaining_litres` ranged from **0L** to **201L**.
-- `multical` had **239856** rows across the review window, from **2026-04-24 00:31:10 BST** through **2026-05-23 13:14:10 BST**, with T1 between **31.5°C** and **45.9°C** and flow up to **780L/h**.
-- `dhw_capacity` still recommends **201L** from the last capacity row at **2026-04-12 03:00:02 BST**.
-- DHW logs showed **74** crossover completions to **201L**, **616** no-crossover charge endings, and **25** HwcStorage crash caps, including normal caps to **148L** after draws.
-- Impossible `HwcStorageTemp=0.0` is still present: **303** controller decisions used zero HwcStorage values and **8000** persisted `dhw` rows in the review window had `hwc_storage=0`.
-- PostgreSQL was mostly working but not perfectly continuous: logs contain **5292** connection errors between **2026-04-25 00:47 BST** and **2026-05-19 17:58 BST**. Later TimescaleDB rows confirm recovery.
+- **Lighting:** The two-second false-OFF guard is verified in production. Across 576 motion ON sessions, the controller retried 505 early OFF reports in 419 sessions. Of those sessions, 411 reached timer expiry and eight ended with a later OFF. Across all sessions there were 560 expiries and 16 suppressions; none cancelled within two seconds of ON (shortest 2.33s). These are controller decisions, not proof of physical lamp state or human intent.
+- **New lighting availability issue:** After a June 4 WebSocket reset, the next successful Zigbee2MQTT connection was September 13. Motion decisions resumed, then stopped appearing after October 18 despite fresh database rows from both motion devices through November 27. A healthy DHW loop is not evidence that lighting is working.
+- **PostgreSQL:** 1,602,621 Multical samples (98.75% of expected 10-second slots), last at 08:09:50 on November 27. The controller logged 72,946 PostgreSQL connect failures on 35 dates, May 25–November 24. Eight Multical gaps exceeded an hour; the largest (June 19, 01:27:10–19:37:30) coincided with 26,140 connect failures. Later rows confirm recovery, not the cause of the interruption.
+- **DHW:** 572,554 persisted estimates ranged from 0 to 201 L; the last was 201 L, standby, at 07:45:46 on November 27. The controller logged 421 crossover completions to 201 L, 2,700 no-crossover endings and 175 storage-temperature crash caps. The model still accepted impossible inputs and frequently persisted unchanged data. New findings are an extreme high storage temperature, a zero T1 despite nearby valid samples, and a capacity recommendation now too old to reload.
 
-Status changes:
-- **PostgreSQL-first runtime:** remains **Complete / monitor for interruptions**. The service is writing and reading PostgreSQL data, but the repeated connection-error bursts should be treated as an operational reliability issue rather than a migration blocker.
-- **Motion lighting automation:** changed to **Problematic / Investigating** after focused log review. Data still shows lux gating, timer resets, and timer expiries, but many motion ON sequences are cancelled by an `OFF` report within milliseconds, which is too fast to be a real manual override.
-- **DHW tracking model:** remains **Progressing**. It repeatedly recovers to **201L / full** after successful charges and tracks draw/crash caps, but bad HwcStorage inputs and unexpectedly frequent `dhw` writes mean it is not settled.
-- **Reject impossible HwcStorage readings:** remains **Open** and is more urgent. Zero HwcStorage values now appear in both controller decisions and persisted rows, including some crossover completions.
+## Release check: 2026-11-28
 
-New issues:
-- **Open: Investigate PostgreSQL connection-error bursts** — repeated connect failures occurred over the review window despite later recovery and continued writes.
-- **Open: Review DHW write frequency** — `dhw` received **87827** rows since the previous review, including apparent 10-second writes during active charge periods, which conflicts with the intended state-change-boundary persistence model.
+At 17:20:18 UTC, `pi5data` restarted on the locally tested ARM64 binary (SHA-256 `734ffa7ec20e014aeba273bb362f7cb68102ff608b10d4697591f855d1301be2`). The running executable matched that digest.
+
+- **Restart and DHW:** Capacity was 177 L both before and after; the April 201 L recommendation was outside the 90-day window. The first HTTP response was unknown until inputs arrived. Startup then restored 177 L, idle, with storage at 43.5°C and fresh Multical data. Subsequent standby samples advanced in time with zero flow and no new DHW row. No charge end, draw, or sensor fault was induced.
+- **Zigbee:** The journal confirmed a connection and an online bridge. The lights API returned cached states; the smoke test did not observe a fresh occupancy-to-lamp sequence or a silent-link reconnect.
+- **Live status endpoint:** One read returned a zero target temperature and another a zero return temperature. Later reads returned 45°C and 27°C respectively. These fields have existing zero fallbacks; their transient readings do not establish a setpoint change.
+- **Rollback:** The previous executable is retained on `pi5data` at `/var/backups/z2m-hub/z2m-hub.20261128T172018Z.5c43558ff8044114d5767dae7da8570102ee241747c424d8212d72bf9602370d`.
 
 ## Active Work
 
-These items are the live unresolved z2m-hub questions.
+Current statuses and the next checks supported by this review.
 
 ### Complete / Monitor: PostgreSQL-first Runtime
 
-The repo-local runtime cutover is complete and production is writing/reading through PostgreSQL-backed paths.
-
-The 2026-05-23 review confirms live TimescaleDB data through the review timestamp, but also found repeated PostgreSQL connection-error bursts. Treat the migration as complete while monitoring and investigating runtime availability interruptions.
+Production reads and writes continued through the review. The migration remains complete; track missing telemetry and failed connections under the availability item below.
 
 ### Problematic / Investigating: Motion Lighting Automation
 
-The hall and landing motion automation is live, but production behaviour is patchy.
+When receiving motion, the controller applied lux gating (6,976 bright skips), reset active timers (3,029 times) and expired them.
 
-A focused 2026-05-23 review of motion-related logs from **2026-05-20 06:38 BST** to **2026-05-23 13:16 BST** found **36** motion-triggered ON sequences, **18** timer expiries, and **18** apparent manual-off cancellations. The cancellation pattern is suspicious: **17** of the 18 happened within about **0.07-0.18s** of the ON command, far too quickly for a human override. This likely means a stale or failed Zigbee `OFF` state report is being interpreted as manual OFF, cancelling the shared timer and suppressing retriggering. If one light did turn on before the false cancellation, it can then remain on without an automation timer.
+The early-cancellation defect no longer explains the service-wide gaps. Do not mark lighting operational until fresh occupancy produces a controller decision and the expected lamp response.
 
-Timer-driven sessions that were not cancelled generally did turn off, but occupancy resets legitimately extended some ON periods beyond 300s; the longest reviewed timer-driven period was about **17 minutes**. Lux gating may also feel patchy around the threshold: hall motion often skipped at **16 lx** because the configured threshold is `<= 15 lx`.
+### Complete / Monitor: Distinguish False Zigbee OFF Reports from Manual Override
+
+The deployed guard retried early OFF reports and kept the timer armed, as shown by the paired ON/retry/expiry events above.
+
+Four later suppressions fell between 2.33s and 2.59s after ON; the journal cannot distinguish a delayed state report from a genuine override. Monitor those cases rather than assuming every later OFF is manual.
+
+### Open: Restore Visibility of Motion Events at the Controller
+
+The WebSocket reset at 11:50 on June 4 and did not log a successful reconnect until 16:45 on September 13.
+
+Across the window, 1,719,202 connection attempts failed, mostly with connection refused. After reconnection the last logged motion decision was October 18 at 08:53. TimescaleDB subsequently recorded 10,183 hall-motion and 7,440 landing-motion device rows; those rows do not record occupancy or prove delivery to the controller. Trace a fresh occupancy event from the bridge to the controller and check how a prolonged disconnect or silent connection is detected. The cause of the October silence is not established.
 
 ### Progressing: DHW Tracking Model
 
-The DHW model is live, persists state to PostgreSQL, and recovers useful volume after charge completion.
-
-The 2026-05-23 review showed repeated full-cylinder recoveries to **201L**, no-crossover interpolation paths, and HwcStorage crash caps. Continue validating charge/draw transitions, especially where impossible HwcStorage readings or unusually frequent persistence may distort the model.
+Charge completions and draw caps remain visible; treat litres as an estimate, not measured available volume. Resolve the input and capacity issues below before treating full/empty transitions as reliable.
 
 ### Open: Reject Impossible HwcStorageTemp Readings
 
-The eBUS storage-temperature input can briefly report impossible values during charging.
+18,113 DHW rows (3.16%, down from 9.11%) stored zero. Zero storage temperature appeared in 743 no-crossover and 33 crossover completion logs.
 
-The 2026-05-23 review found this is ongoing: **303** controller decisions used `HwcS=0.0`, **8000** persisted `dhw` rows had `hwc_storage=0`, and some crossover completions logged `HwcS=0.0`. The input filter should mark physically impossible storage readings as stale so they do not influence thermocline classification, persistence, or dashboard confidence.
+The problem is not limited to zeros: three DHW rows stored **131,077°C** while T1 was near 45°C; the independent eBUS poll history recorded the same value in the same second on October 15. Reject implausible high and low values before classification, persistence or display.
+
+### Open: Investigate Zero T1 in Persisted DHW State
+
+At 10:26:27 on September 19, a 148 L estimate stored both T1 and storage temperature as zero.
+
+Multical T1 was null at 10:26:10 but 43.19°C at both 10:26:20 and 10:26:30. Trace how missing or failed reads reach the model; the surrounding samples do not establish which read produced the zero.
+
+### Open: Check Capacity Recommendation Freshness Before Restart
+
+No new `dhw_capacity` row arrived. The last recommendation (201 L, April 12) is outside the startup query's 90-day window.
+
+The May startup logged a 177 L config upgraded to 201 L; with that config and no fresh recommendation, a restart would retain 177 L instead. Check the recommendation producer and intended fallback. No restart was performed for this review.
 
 ### Open: Investigate PostgreSQL Connection-Error Bursts
 
-The service should recover from transient database failures, but repeated connection errors need operational review.
+Failures recurred, with missing Multical telemetry during major bursts (18h10m on June 19, 8h38m on August 2, 7h59m on October 18).
 
-Logs since the previous review contain **5292** `PostgreSQL connect error` entries, first seen **2026-04-25 00:47 BST** and last seen **2026-05-19 17:58 BST**. Later `dhw` and `multical` rows prove recovery, but the cause and user-visible impact are unknown.
+Correlate those windows with database, host and ingestion logs. Failed attempts are not distinct outages; silence in event-driven DHW writes alone does not establish downtime.
 
 ### Open: Review DHW Write Frequency
 
-DHW persistence should happen on meaningful state-change boundaries, not every polling tick.
+453,166 of 572,553 adjacent DHW row pairs were 9–11 seconds apart; 53,012 of those repeated all eight payload fields.
 
-The review found **87827** `dhw` rows over about 29 days, with recent rows arriving every 10 seconds during a charge state. Confirm whether current write triggers are intentionally capturing changing sensor fields or whether the persistence gate is too broad.
-
-### Progressing: Distinguish False Zigbee OFF Reports from Manual Override
-
-Manual-off suppression should only trigger when a user actually cancels an active motion-light period.
-
-The focused motion review found repeated `Manual OFF` logs within milliseconds of sending motion ON commands. The local fix now ignores an `OFF` report from a motion light during the first two seconds after automation sends that light an `ON`, keeps the timer armed, and retries `ON` for that light. Deploy and review production logs before closing this item.
+The local draw-write gate compares volume with the last charge-reset baseline, not the previous sample, so it can stay true after a draw stops. Verify the production writer and trigger before changing it; table rows identify neither.
 
 ## Backlog
 
-Lower-priority work that is not blocking production.
+Documentation follow-up is separate from production health.
 
-1. **Open: Reduce or retire `lat.md/tsdb-migration.md`** once the closure note no longer needs to be a first-class node.
-2. **Open: Keep plan/review docs current** now that this repo has a structured operational review file.
+1. **Open: Reduce or retire `lat.md/tsdb-migration.md`.** No operational evidence changes this documentation decision.
+2. **Recurring: Keep plan/review docs current.** Completed for this window; start the next pull at the cutoff above.

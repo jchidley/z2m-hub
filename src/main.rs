@@ -278,7 +278,20 @@ impl std::fmt::Display for DhwChargeState {
     }
 }
 
+// Keep an observed end distinct from an active charge while waiting for usable inputs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ChargeObservation {
+    /// First fresh volume since startup, even if storage is still missing.
+    Startup(Option<f64>),
+    Idle,
+    Charging,
+    /// First fresh volume at or after a confirmed end.
+    EndPending(Option<f64>),
+    UntrackedCharge,
+}
+
 /// DHW tracking state — physics-based model per dhw-cylinder-analysis.md
+#[cfg_attr(test, derive(Clone))]
 struct DhwState {
     /// Runtime full capacity (config value, possibly upgraded by database autoload)
     full_litres: f64,
@@ -290,8 +303,8 @@ struct DhwState {
     multical_stale: bool,
     /// Latest observed Multical timestamp from the PostgreSQL polling helpers
     multical_timestamp: String,
-    /// Whether startup still needs a fresh Multical snapshot before volume offset recovery
-    startup_recovery_pending: bool,
+    /// A fresh volume can anchor recovery even when T1 is unavailable.
+    volume_available: bool,
 
     // ── Crossover tracking ──
     /// T1 when charge started (the threshold HwcStorage must reach)
@@ -324,7 +337,9 @@ struct DhwState {
     current_hwc: f64,
 
     // ── Flags ──
-    was_charging: bool,
+    charge_observation: ChargeObservation,
+    charge_status_unavailable: bool,
+    storage_unavailable: bool,
     charge_state: DhwChargeState,
 }
 
@@ -343,6 +358,9 @@ const LIGHTS: &[&str] = &["landing", "hall", "top_landing"];
 const MOTION_LIGHTS: &[&str] = &["landing", "hall"];
 const OFF_DELAY: Duration = Duration::from_secs(300);
 const OFF_REPORT_GRACE: Duration = Duration::from_secs(2);
+// Quiet devices need not publish: ask the bridge for an application event before reconnecting.
+const Z2M_IDLE: Duration = Duration::from_secs(300);
+const Z2M_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const HTTP_PORT: u16 = 3030;
 
@@ -390,7 +408,7 @@ async fn main() {
         volume_at_reset: 0.0,
         multical_stale: true,
         multical_timestamp: String::new(),
-        startup_recovery_pending: true,
+        volume_available: false,
         t1_at_charge_start: 0.0,
         crossover_achieved: false,
         t1_at_charge_end: 0.0,
@@ -403,7 +421,9 @@ async fn main() {
         drawing: false,
         current_t1: 0.0,
         current_hwc: 0.0,
-        was_charging: false,
+        charge_observation: ChargeObservation::Startup(None),
+        charge_status_unavailable: true,
+        storage_unavailable: true,
         charge_state: DhwChargeState::Standby,
     }));
 
@@ -447,7 +467,7 @@ async fn main() {
         _ = timer_loop(timer_state, timer_cmd_tx) => {
             error!("Timer loop exited unexpectedly");
         }
-        _ = z2m_connection_loop(automation_state, cmd_tx, z2m_state) => {
+        _ = z2m_connection_loop(Z2M_WS_URL, automation_state, cmd_tx, z2m_state) => {
             error!("Z2M connection loop exited unexpectedly");
         }
         _ = dhw_tracking_loop(dhw_state_loop, dhw_pg, config.clone()) => {
@@ -467,14 +487,18 @@ async fn main() {
 
 async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value> {
     let dhw = state.dhw_state.lock().await;
+    let estimate_unknown =
+        dhw.multical_stale || dhw.storage_unavailable || dhw.charge_status_unavailable;
     Json(serde_json::json!({
-        "remaining_litres": if dhw.multical_stale { serde_json::Value::Null } else { serde_json::json!(dhw.remaining) },
+        "remaining_litres": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.remaining) },
         "full_litres": dhw.full_litres,
-        "effective_t1": if dhw.multical_stale { serde_json::Value::Null } else { serde_json::json!(dhw.effective_t1) },
-        "charge_state": if dhw.multical_stale { "unknown".to_string() } else { dhw.charge_state.to_string() },
-        "crossover_achieved": if dhw.multical_stale { serde_json::Value::Null } else { serde_json::json!(dhw.crossover_achieved) },
-        "t1": if dhw.multical_stale { serde_json::Value::Null } else { serde_json::json!(dhw.current_t1) },
-        "hwc_storage": dhw.current_hwc,
+        "effective_t1": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.effective_t1) },
+        "charge_state": if estimate_unknown { "unknown".to_string() } else { dhw.charge_state.to_string() },
+        "crossover_achieved": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.crossover_achieved) },
+        "t1": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.current_t1) },
+        "charge_status_unavailable": dhw.charge_status_unavailable,
+        "storage_unavailable": dhw.storage_unavailable,
+        "hwc_storage": (!dhw.storage_unavailable).then_some(dhw.current_hwc),
         "multical_stale": dhw.multical_stale,
         "timestamp": if dhw.multical_timestamp.is_empty() { serde_json::Value::Null } else { serde_json::json!(dhw.multical_timestamp) },
         "ok": true
@@ -593,10 +617,37 @@ async fn ebusd_command(cmd: &str) -> Result<String, Box<dyn std::error::Error + 
     Ok(buf.trim().to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChargeStatus {
+    Active,
+    Idle,
+    Unknown,
+}
+
+fn classify_charge_status(sfmode: Option<&str>, status: Option<&str>) -> ChargeStatus {
+    // Status01: flow;return;outside;dhw;storage;pumpstate. ebusd uses '-'
+    // for an unavailable temperature; it can still report the pump state.
+    let pump = status.and_then(|reply| {
+        let mut fields = reply.split(';');
+        for _ in 0..5 {
+            let field = fields.next()?.trim();
+            if field != "-" && !field.parse::<f64>().is_ok_and(f64::is_finite) {
+                return None;
+            }
+        }
+        let pump = fields.next()?.trim();
+        fields.next().is_none().then_some(pump)
+    });
+    match (sfmode, pump) {
+        (Some("load"), _) | (_, Some("hwc")) => ChargeStatus::Active,
+        (Some("auto" | "idle" | "off"), Some("off" | "on" | "overrun")) => ChargeStatus::Idle,
+        _ => ChargeStatus::Unknown,
+    }
+}
+
 fn parse_status01(status: &str, sfmode: &str) -> (bool, f64) {
-    // Status01 format: "flow;return;outside;dhw;storage;pumpstate"
-    // pumpstate: off/on/overrun/hwc
-    let charging = status.ends_with(";hwc") || sfmode == "load";
+    // The live boost/status UI retains its boolean; tracking uses all three states.
+    let charging = classify_charge_status(Some(sfmode), Some(status)) == ChargeStatus::Active;
     let return_temp = status
         .split(';')
         .nth(1)
@@ -650,11 +701,7 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
         .0;
 
     // HwcStorageTemp — VR 10 NTC in cylinder dry pocket, above bottom coil
-    let cylinder_temp: f64 = ebusd_command("read -f -c 700 HwcStorageTemp")
-        .await
-        .unwrap_or_default()
-        .parse()
-        .unwrap_or(0.0);
+    let cylinder_temp = get_hwc_storage_temp().await;
 
     Json(serde_json::json!({
         "ok": true,
@@ -920,13 +967,17 @@ async function updateHotWater() {
 
     waterEl.classList.remove('cool', 'warm', 'unknown');
 
-    if (d.multical_stale) {
+    if (d.multical_stale || d.storage_unavailable || d.charge_status_unavailable) {
       litresEl.textContent = '?';
       waterEl.style.height = '100%';
       waterEl.classList.add('unknown');
       el.textContent = 'Unknown';
       el.className = 'hw-status unknown';
-      if (d.timestamp) {
+      if (!d.multical_stale) {
+        updatedEl.textContent = d.storage_unavailable
+          ? 'Storage temperature unavailable'
+          : 'Charge status unavailable';
+      } else if (d.timestamp) {
         const t = new Date(d.timestamp);
         updatedEl.textContent = 'Multical stale since ' + t.toLocaleString();
       } else {
@@ -1177,11 +1228,15 @@ async fn api_heating_kill(State(state): State<AppState>) -> Json<serde_json::Val
 
 // ── DHW tracking loop (physics-based model) ────────────────────────────────
 
+// Filter after LIMIT: an older register cannot stand in for a missing latest one.
+// Select float8 explicitly so a conversion failure takes the query-error path,
+// never the generic row decoder's numeric zero with a valid timestamp.
 async fn get_current_volume(pg: &dyn PgAccess) -> (f64, String) {
     pg.query_f64(
-        "SELECT dhw_volume_v1, time FROM multical \
-         WHERE time >= now() - interval '1 hour' \
-         ORDER BY time DESC LIMIT 1",
+        "SELECT volume, time FROM ( \
+             SELECT dhw_volume_v1::float8 AS volume, time FROM multical \
+             WHERE time >= now() - interval '1 hour' ORDER BY time DESC LIMIT 1 \
+         ) AS latest WHERE volume IS NOT NULL",
     )
     .await
 }
@@ -1227,26 +1282,31 @@ fn multical_snapshot_is_stale(volume_ts: &str, t1_ts: &str) -> bool {
 }
 
 fn update_multical_status(s: &mut DhwState, volume_ts: &str, t1_ts: &str, flow_ts: &str) {
+    s.volume_available = !volume_ts.is_empty();
     s.multical_stale = multical_snapshot_is_stale(volume_ts, t1_ts);
     s.multical_timestamp = latest_multical_timestamp([volume_ts, t1_ts, flow_ts]);
 }
 
-async fn get_hwc_storage_temp() -> f64 {
-    ebusd_command("read -f -c 700 HwcStorageTemp")
-        .await
-        .unwrap_or_default()
-        .parse()
-        .unwrap_or(0.0)
+/// This cylinder stores liquid water. Use physical bounds, not a comfort-temperature cutoff.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+struct StorageTemp(f64);
+
+impl StorageTemp {
+    fn parse(reply: &str) -> Option<Self> {
+        let c = reply.trim().parse::<f64>().ok()?;
+        // The eBUS EXP field is float32: decoded denormals are known bad readings.
+        (c >= f64::from(f32::MIN_POSITIVE) && c < 100.0).then_some(Self(c))
+    }
 }
 
-async fn is_charging() -> bool {
-    let sfmode = ebusd_command("read -f -c 700 HwcSFMode")
-        .await
-        .unwrap_or_default();
-    let status = ebusd_command("read -f -c hmu Status01")
-        .await
-        .unwrap_or_default();
-    status.ends_with(";hwc") || sfmode == "load"
+async fn get_hwc_storage_temp() -> Option<StorageTemp> {
+    StorageTemp::parse(&ebusd_command("read -f -c 700 HwcStorageTemp").await.ok()?)
+}
+
+async fn read_charge_status() -> ChargeStatus {
+    let sfmode = ebusd_command("read -f -c 700 HwcSFMode").await.ok();
+    let status = ebusd_command("read -f -c hmu Status01").await.ok();
+    classify_charge_status(sfmode.as_deref(), status.as_deref())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1455,10 +1515,10 @@ fn reconstruct_volume_at_reset(full_litres: f64, remaining: f64, volume_now: f64
 
 #[derive(Debug, Clone, Copy)]
 struct LiveDhwTick {
-    charging: bool,
+    charge_status: ChargeStatus,
     volume_now: f64,
     t1_now: f64,
-    hwc_now: f64,
+    hwc_now: Option<StorageTemp>,
     dhw_flow: f64,
 }
 
@@ -1472,12 +1532,15 @@ fn apply_startup_recovery(
 ) {
     s.remaining = remaining;
     s.volume_at_reset = reconstruct_volume_at_reset(s.full_litres, remaining, volume_now);
-    s.was_charging = charging;
+    s.charge_observation = if charging {
+        ChargeObservation::Charging
+    } else {
+        ChargeObservation::Idle
+    };
     s.current_t1 = t1_now;
     s.current_hwc = hwc_now;
     s.effective_t1 = t1_now;
     s.t1_at_charge_end = t1_now;
-    s.startup_recovery_pending = false;
     if charging {
         s.t1_at_charge_start = t1_now;
         s.charge_state = DhwChargeState::ChargingBelow;
@@ -1485,25 +1548,87 @@ fn apply_startup_recovery(
 }
 
 fn apply_live_dhw_tick(s: &mut DhwState, cfg: &DhwConfig, tick: LiveDhwTick) -> bool {
+    if !s.storage_unavailable && tick.hwc_now.is_none() {
+        warn!("DHW storage reading unavailable; holding estimate");
+    }
+    s.storage_unavailable = tick.hwc_now.is_none();
+    if let Some(hwc) = tick.hwc_now {
+        s.current_hwc = hwc.0;
+    }
+    let status_unavailable = tick.charge_status == ChargeStatus::Unknown;
+    if status_unavailable && !s.charge_status_unavailable {
+        warn!("DHW charge status unavailable; holding estimate");
+    }
+    s.charge_status_unavailable = status_unavailable;
+    let fresh_volume = s.volume_available.then_some(tick.volume_now);
+    if let ChargeObservation::Startup(first) | ChargeObservation::EndPending(first) =
+        &mut s.charge_observation
+    {
+        if first.is_none() {
+            *first = fresh_volume;
+        }
+    }
+    let charging = match tick.charge_status {
+        ChargeStatus::Active => true,
+        ChargeStatus::Idle => false,
+        ChargeStatus::Unknown => return false,
+    };
+
+    let Some(StorageTemp(hwc_now)) = tick.hwc_now.filter(|_| !s.multical_stale) else {
+        // With known charge status, record edges even if a temperature or meter
+        // reading is unavailable, but don't consume completion evidence.
+        s.charge_observation = match (s.charge_observation, charging) {
+            (ChargeObservation::Charging, false) => ChargeObservation::EndPending(fresh_volume),
+            (ChargeObservation::EndPending(_) | ChargeObservation::Idle, true) => {
+                ChargeObservation::UntrackedCharge
+            }
+            (phase, _) => phase,
+        };
+        return false;
+    };
+    if let ChargeObservation::Startup(first) = s.charge_observation {
+        let anchor = first.unwrap_or(tick.volume_now).min(tick.volume_now);
+        apply_startup_recovery(s, s.remaining, anchor, charging, tick.t1_now, hwc_now);
+        if tick.volume_now > anchor {
+            apply_draw_tracking(s, cfg, tick.volume_now, tick.t1_now, hwc_now);
+        }
+        return false;
+    }
     let mut should_write = false;
-
     s.current_t1 = tick.t1_now;
-    s.current_hwc = tick.hwc_now;
 
-    if tick.charging && !s.was_charging {
+    if charging && s.charge_observation != ChargeObservation::Charging {
         s.t1_at_charge_start = tick.t1_now;
         s.crossover_achieved = false;
         s.charge_state = DhwChargeState::ChargingBelow;
     }
 
-    if tick.charging && !s.crossover_achieved && tick.hwc_now >= s.t1_at_charge_start {
+    if charging && !s.crossover_achieved && hwc_now >= s.t1_at_charge_start {
         s.crossover_achieved = true;
         s.charge_state = DhwChargeState::ChargingUniform;
     }
 
-    if s.was_charging && !tick.charging {
-        apply_charge_completion(s, cfg, tick.t1_now, tick.hwc_now);
-        s.volume_at_reset = tick.volume_now;
+    if !charging && s.charge_observation == ChargeObservation::UntrackedCharge {
+        // A whole charge went unmeasured. Resume with the prior litres, not a
+        // fabricated completion or a charging label from before the gap.
+        s.crossover_achieved = false;
+        s.charge_state = DhwChargeState::Standby;
+    }
+    if !charging
+        && matches!(
+            s.charge_observation,
+            ChargeObservation::Charging | ChargeObservation::EndPending(_)
+        )
+    {
+        apply_charge_completion(s, cfg, tick.t1_now, hwc_now);
+        s.volume_at_reset = match s.charge_observation {
+            // Include measured draws since the end, even for a partial refill.
+            // The normal draw calculation below then applies volume and thermal caps.
+            ChargeObservation::EndPending(Some(end)) if tick.volume_now > end => {
+                reconstruct_volume_at_reset(s.full_litres, s.remaining, end)
+            }
+            _ => tick.volume_now,
+        };
         s.hwc_crash_detected = false;
         should_write = true;
     }
@@ -1512,13 +1637,13 @@ fn apply_live_dhw_tick(s: &mut DhwState, cfg: &DhwConfig, tick: LiveDhwTick) -> 
 
     if is_drawing && !s.drawing {
         s.drawing = true;
-        s.hwc_pre_draw = tick.hwc_now;
+        s.hwc_pre_draw = hwc_now;
         s.t1_pre_draw = tick.t1_now;
         s.hwc_crash_detected = false;
     }
 
     if tick.volume_now > s.volume_at_reset {
-        apply_draw_tracking(s, cfg, tick.volume_now, tick.t1_now, tick.hwc_now);
+        apply_draw_tracking(s, cfg, tick.volume_now, tick.t1_now, hwc_now);
         should_write = true;
     }
 
@@ -1527,11 +1652,15 @@ fn apply_live_dhw_tick(s: &mut DhwState, cfg: &DhwConfig, tick: LiveDhwTick) -> 
         should_write = true;
     }
 
-    if !tick.charging && !s.drawing {
+    if !charging && !s.drawing {
         apply_standby_decay(s, cfg);
     }
 
-    s.was_charging = tick.charging;
+    s.charge_observation = if charging {
+        ChargeObservation::Charging
+    } else {
+        ChargeObservation::Idle
+    };
     should_write
 }
 
@@ -1586,10 +1715,11 @@ async fn dhw_tracking_loop(
             )
             .await;
         let (volume, volume_ts) = get_current_volume(pg.as_ref()).await;
-        let charging = is_charging().await;
+        let charge_status = read_charge_status().await;
         let (t1, t1_ts) = get_current_t1(pg.as_ref()).await;
         let (dhw_flow, flow_ts) = get_current_dhw_flow(pg.as_ref()).await;
-        let fallback_multical_ts = if volume_ts.is_empty() && t1_ts.is_empty() && flow_ts.is_empty() {
+        let fallback_multical_ts = if volume_ts.is_empty() && t1_ts.is_empty() && flow_ts.is_empty()
+        {
             get_latest_multical_timestamp(pg.as_ref()).await
         } else {
             String::new()
@@ -1598,25 +1728,25 @@ async fn dhw_tracking_loop(
 
         let mut s = state.lock().await;
         s.remaining = remaining;
-        s.current_hwc = hwc;
-        s.was_charging = charging;
         update_multical_status(&mut s, &volume_ts, &t1_ts, &flow_ts);
         if s.multical_timestamp.is_empty() {
             s.multical_timestamp = fallback_multical_ts;
         }
-        if s.multical_stale {
-            s.startup_recovery_pending = true;
-            warn!(
-                "DHW init: Multical snapshot stale; startup recovery deferred until fresh volume/T1 telemetry returns"
-            );
-        } else {
-            apply_startup_recovery(&mut s, remaining, volume, charging, t1, hwc);
-        }
+        apply_live_dhw_tick(
+            &mut s,
+            cfg,
+            LiveDhwTick {
+                charge_status,
+                volume_now: volume,
+                t1_now: t1,
+                hwc_now: hwc,
+                dhw_flow,
+            },
+        );
         info!(
             "DHW init: remaining={remaining:.1}L, full={:.0}L, volume={volume:.1}, \
-             T1={t1:.1}, flow={dhw_flow:.1}, HwcS={hwc:.1}, charging={charging}, multical_stale={}",
-            s.full_litres,
-            s.multical_stale
+             T1={t1:.1}, flow={dhw_flow:.1}, HwcS={hwc:?}, charge_status={charge_status:?}, multical_stale={}",
+            s.full_litres, s.multical_stale
         );
     }
 
@@ -1624,18 +1754,19 @@ async fn dhw_tracking_loop(
     loop {
         interval.tick().await;
 
-        let charging = is_charging().await;
+        let charge_status = read_charge_status().await;
         let (volume_now, volume_ts) = get_current_volume(pg.as_ref()).await;
         let (t1_now, t1_ts) = get_current_t1(pg.as_ref()).await;
         let hwc_now = get_hwc_storage_temp().await;
         let (dhw_flow, flow_ts) = get_current_dhw_flow(pg.as_ref()).await;
-        let fallback_multical_ts = if volume_ts.is_empty() && t1_ts.is_empty() && flow_ts.is_empty() {
+        let fallback_multical_ts = if volume_ts.is_empty() && t1_ts.is_empty() && flow_ts.is_empty()
+        {
             get_latest_multical_timestamp(pg.as_ref()).await
         } else {
             String::new()
         };
         let tick = LiveDhwTick {
-            charging,
+            charge_status,
             volume_now,
             t1_now,
             hwc_now,
@@ -1647,17 +1778,7 @@ async fn dhw_tracking_loop(
         if s.multical_timestamp.is_empty() {
             s.multical_timestamp = fallback_multical_ts;
         }
-        let should_write = if s.multical_stale {
-            s.current_hwc = hwc_now;
-            false
-        } else if s.startup_recovery_pending {
-            let remaining = s.remaining;
-            apply_startup_recovery(&mut s, remaining, volume_now, charging, t1_now, hwc_now);
-            false
-        } else {
-            apply_live_dhw_tick(&mut s, cfg, tick)
-        };
-        if should_write {
+        if apply_live_dhw_tick(&mut s, cfg, tick) {
             pg.write_dhw(&s).await;
         }
     }
@@ -1689,59 +1810,83 @@ async fn timer_loop(state: Arc<Mutex<AutomationState>>, cmd_tx: broadcast::Sende
 // ── Z2M WebSocket ───────────────────────────────────────────────────────────
 
 async fn z2m_connection_loop(
+    url: &str,
     state: Arc<Mutex<AutomationState>>,
     cmd_tx: broadcast::Sender<Z2mMessage>,
     z2m_state: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
 ) {
     loop {
-        info!("Connecting to Z2M at {Z2M_WS_URL}");
-        match tokio_tungstenite::connect_async(Z2M_WS_URL).await {
-            Ok((ws_stream, _)) => {
+        info!("Connecting to Z2M at {url}");
+        match tokio::time::timeout(Z2M_REPLY_TIMEOUT, tokio_tungstenite::connect_async(url)).await {
+            Ok(Ok((mut ws, _))) => {
+                use tokio_tungstenite::tungstenite::Message;
                 info!("Connected to Z2M");
-                let (write, read) = ws_stream.split();
-                let write = Arc::new(Mutex::new(write));
-
-                let write_clone = write.clone();
-                let mut cmd_rx = cmd_tx.subscribe();
-                let writer_handle = tokio::spawn(async move {
-                    while let Ok(msg) = cmd_rx.recv().await {
-                        let text = serde_json::to_string(&msg).unwrap();
-                        info!("Sending to Z2M: {text}");
-                        let mut w = write_clone.lock().await;
-                        if let Err(e) = w
-                            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
-                            .await
-                        {
-                            error!("WS write error: {e}");
-                            break;
-                        }
-                    }
-                });
-
-                let mut read = read;
+                let mut commands = cmd_tx.subscribe();
+                let mut deadline = Instant::now() + Z2M_IDLE;
+                let mut probing = false;
                 loop {
-                    match read.next().await {
-                        Some(Ok(msg)) => {
-                            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
-                                handle_z2m_message(&text, &state, &cmd_tx, &z2m_state).await;
+                    let outgoing = tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => {
+                            if probing {
+                                warn!("No fresh Z2M event after health check; dropping stale session");
+                                break;
+                            }
+                            info!("Z2M stream quiet; requesting bridge health check");
+                            probing = true;
+                            deadline = Instant::now() + Z2M_REPLY_TIMEOUT;
+                            Z2mMessage {
+                                topic: "bridge/request/health_check".into(),
+                                payload: serde_json::json!({}),
                             }
                         }
-                        Some(Err(e)) => {
-                            error!("WS read error: {e}");
+                        frame = ws.next() => {
+                            match frame {
+                                Some(Ok(Message::Text(text))) => {
+                                    if handle_z2m_message(&text, &state, &cmd_tx, &z2m_state).await {
+                                        if probing {
+                                            info!("Fresh event received after Z2M health check");
+                                        }
+                                        probing = false;
+                                        deadline = Instant::now() + Z2M_IDLE;
+                                    }
+                                }
+                                Some(Ok(Message::Close(_))) | None => break,
+                                Some(Err(e)) => { warn!("WS read error: {e}"); break; }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        cmd = commands.recv() => match cmd {
+                            Ok(msg) => msg,
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                warn!("Missed {n} Z2M commands");
+                                continue;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        },
+                    };
+                    let text = serde_json::to_string(&outgoing).unwrap();
+                    info!("Sending to Z2M: {text}");
+                    match tokio::time::timeout(
+                        Z2M_REPLY_TIMEOUT,
+                        ws.send(Message::Text(text.into())),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            warn!("WS write error: {e}");
                             break;
                         }
-                        None => {
-                            warn!("Z2M WebSocket closed");
+                        Err(_) => {
+                            warn!("WS write timed out");
                             break;
                         }
                     }
                 }
-
-                writer_handle.abort();
             }
-            Err(e) => {
-                error!("Failed to connect to Z2M: {e}");
-            }
+            Ok(Err(e)) => error!("Failed to connect to Z2M: {e}"),
+            Err(_) => warn!("Z2M connection timed out"),
         }
 
         warn!("Reconnecting in {RECONNECT_DELAY:?}...");
@@ -1756,12 +1901,12 @@ async fn handle_z2m_message(
     state: &Arc<Mutex<AutomationState>>,
     cmd_tx: &broadcast::Sender<Z2mMessage>,
     z2m_state: &Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
-) {
+) -> bool {
     let msg: Z2mMessage = match serde_json::from_str(text) {
         Ok(m) => m,
         Err(e) => {
             warn!("Failed to parse Z2M message: {e}");
-            return;
+            return false;
         }
     };
 
@@ -1853,7 +1998,9 @@ async fn handle_z2m_message(
                         } else {
                             s.lights_off_at = None;
                             s.suppressed_until = Some(now + OFF_DELAY);
-                            info!("Manual OFF on {topic} — automation suppressed for {OFF_DELAY:?}");
+                            info!(
+                                "Manual OFF on {topic} — automation suppressed for {OFF_DELAY:?}"
+                            );
                         }
                     }
                 }
@@ -1861,6 +2008,12 @@ async fn handle_z2m_message(
         }
         _ => {}
     }
+    // Outgoing commands, even if echoed, are not evidence of a live event stream.
+    (!msg.topic.is_empty() && !msg.topic.contains('/'))
+        || matches!(
+            msg.topic.as_str(),
+            "bridge/state" | "bridge/info" | "bridge/health" | "bridge/response/health_check"
+        )
 }
 
 #[cfg(test)]
@@ -1895,7 +2048,7 @@ mod tests {
             volume_at_reset: 0.0,
             multical_stale: false,
             multical_timestamp: "2026-01-01T00:00:00Z".to_string(),
-            startup_recovery_pending: false,
+            volume_available: true,
             t1_at_charge_start: 40.0,
             crossover_achieved: false,
             t1_at_charge_end: 50.0,
@@ -1908,7 +2061,9 @@ mod tests {
             drawing: false,
             current_t1: 50.0,
             current_hwc: 48.0,
-            was_charging: false,
+            charge_observation: ChargeObservation::Idle,
+            charge_status_unavailable: false,
+            storage_unavailable: false,
             charge_state: DhwChargeState::Full,
         }
     }
@@ -2029,10 +2184,7 @@ mod tests {
         }
 
         fn recorded_queries(&self) -> Vec<String> {
-            self.queries
-                .lock()
-                .expect("fake pg queries mutex")
-                .clone()
+            self.queries.lock().expect("fake pg queries mutex").clone()
         }
     }
 
@@ -2266,7 +2418,7 @@ mod tests {
     }
 
     async fn spawn_ebusd_test_server(
-        responses: Arc<std::collections::HashMap<String, String>>,
+        responses: Arc<std::collections::HashMap<String, impl AsRef<[u8]> + Send + Sync + 'static>>,
         commands: Arc<std::sync::Mutex<Vec<String>>>,
     ) -> tokio::task::JoinHandle<()> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 8888))
@@ -2289,9 +2441,9 @@ mod tests {
                     .lock()
                     .expect("recorded commands mutex")
                     .push(cmd.clone());
-                let response = responses.get(&cmd).cloned().unwrap_or_default();
+                let response = responses.get(&cmd).map(AsRef::as_ref).unwrap_or_default();
                 stream
-                    .write_all(response.as_bytes())
+                    .write_all(response)
                     .await
                     .expect("write ebusd response");
             }
@@ -2311,7 +2463,10 @@ mod tests {
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-            let (mut stream, _) = listener.accept().await.expect("accept observing ebusd client");
+            let (mut stream, _) = listener
+                .accept()
+                .await
+                .expect("accept observing ebusd client");
             let mut raw = Vec::new();
             stream
                 .read_to_end(&mut raw)
@@ -2613,7 +2768,10 @@ mod tests {
         assert!(s.hwc_crash_detected, "crash flag must be armed");
         // remaining was 100.0 → volume draw reduces by 10L → 100.0.min(167.0) = 100.0
         // crash fires but remaining (100.0) is already below cap (148.0), so no change
-        assert_eq!(s.remaining, 100.0, "remaining must not be raised to cap when already within it");
+        assert_eq!(
+            s.remaining, 100.0,
+            "remaining must not be raised to cap when already within it"
+        );
     }
 
     // @lat: [[tests#DHW draw tracking#Severe T1 drop is idempotent when remaining is already zero]]
@@ -2649,7 +2807,10 @@ mod tests {
         // t1_drop = 50.0 - 49.0 = 1.0, > 0.5 and <= 1.5 → moderate
         apply_draw_tracking(&mut s, &cfg, 1010.0, 49.0, 47.5);
 
-        assert_eq!(s.remaining, 15.0, "remaining must not be raised by the 20L cap");
+        assert_eq!(
+            s.remaining, 15.0,
+            "remaining must not be raised by the 20L cap"
+        );
     }
 
     // ── apply_standby_decay tests ───────────────────────────────────────
@@ -2974,9 +3135,9 @@ gap_dissolved = 2.0
         assert_eq!(raw, b"read -f -c 700 HwcStorageTemp\n");
     }
 
-    // @lat: [[tests#eBUS interface#Hwc storage helper parses numeric replies and defaults to zero]]
+    // @lat: [[tests#eBUS interface#Storage helper rejects unusable readings]]
     #[tokio::test]
-    async fn hwc_storage_helper_parses_numeric_reply_and_defaults_to_zero() {
+    async fn storage_helper_rejects_unusable_readings() {
         let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([(
@@ -2988,7 +3149,7 @@ gap_dissolved = 2.0
         let temp = get_hwc_storage_temp().await;
 
         ebusd.await.expect("ebusd task");
-        assert_eq!(temp, 47.25);
+        assert_eq!(temp, Some(StorageTemp(47.25)));
         assert_eq!(
             commands.lock().expect("recorded commands mutex").as_slice(),
             &["read -f -c 700 HwcStorageTemp".to_string()]
@@ -3004,7 +3165,7 @@ gap_dissolved = 2.0
         let temp = get_hwc_storage_temp().await;
 
         ebusd.await.expect("ebusd task");
-        assert_eq!(temp, 0.0);
+        assert_eq!(temp, None);
         assert_eq!(
             commands.lock().expect("recorded commands mutex").as_slice(),
             &["read -f -c 700 HwcStorageTemp".to_string()]
@@ -3017,10 +3178,7 @@ gap_dissolved = 2.0
         let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([
-            (
-                "read -f -c 700 HwcSFMode".to_string(),
-                "auto".to_string(),
-            ),
+            ("read -f -c 700 HwcSFMode".to_string(), "auto".to_string()),
             (
                 "read -f -c hmu Status01".to_string(),
                 "50.0;37.5;8.0;55.0;49.0;hwc".to_string(),
@@ -3028,7 +3186,7 @@ gap_dissolved = 2.0
         ]));
         let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
 
-        assert!(is_charging().await);
+        assert_eq!(read_charge_status().await, ChargeStatus::Active);
 
         ebusd.await.expect("ebusd task");
         assert_eq!(
@@ -3041,10 +3199,7 @@ gap_dissolved = 2.0
 
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([
-            (
-                "read -f -c 700 HwcSFMode".to_string(),
-                "idle".to_string(),
-            ),
+            ("read -f -c 700 HwcSFMode".to_string(), "idle".to_string()),
             (
                 "read -f -c hmu Status01".to_string(),
                 "50.0;37.5;8.0;55.0;49.0;off".to_string(),
@@ -3052,7 +3207,7 @@ gap_dissolved = 2.0
         ]));
         let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
 
-        assert!(!is_charging().await);
+        assert_eq!(read_charge_status().await, ChargeStatus::Idle);
 
         ebusd.await.expect("ebusd task");
         assert_eq!(
@@ -3170,9 +3325,10 @@ gap_dissolved = 2.0
         let fake_pg = Arc::new(
             FakePg::default()
                 .with_query_result(
-                    "SELECT dhw_volume_v1, time FROM multical \
-                     WHERE time >= now() - interval '1 hour' \
-                     ORDER BY time DESC LIMIT 1",
+                    "SELECT volume, time FROM ( \
+                         SELECT dhw_volume_v1::float8 AS volume, time FROM multical \
+                         WHERE time >= now() - interval '1 hour' ORDER BY time DESC LIMIT 1 \
+                     ) AS latest WHERE volume IS NOT NULL",
                     123.4,
                     "2026-01-01T00:00:00Z",
                 )
@@ -3192,15 +3348,25 @@ gap_dissolved = 2.0
                 ),
         );
 
-        assert_eq!(get_current_volume(fake_pg.as_ref()).await, (123.4, "2026-01-01T00:00:00Z".to_string()));
-        assert_eq!(get_current_t1(fake_pg.as_ref()).await, (54.5, "2026-01-01T00:00:00Z".to_string()));
-        assert_eq!(get_current_dhw_flow(fake_pg.as_ref()).await, (8.75, "2026-01-01T00:00:00Z".to_string()));
+        assert_eq!(
+            get_current_volume(fake_pg.as_ref()).await,
+            (123.4, "2026-01-01T00:00:00Z".to_string())
+        );
+        assert_eq!(
+            get_current_t1(fake_pg.as_ref()).await,
+            (54.5, "2026-01-01T00:00:00Z".to_string())
+        );
+        assert_eq!(
+            get_current_dhw_flow(fake_pg.as_ref()).await,
+            (8.75, "2026-01-01T00:00:00Z".to_string())
+        );
         assert_eq!(
             fake_pg.recorded_queries(),
             vec![
-                "SELECT dhw_volume_v1, time FROM multical \
-                 WHERE time >= now() - interval '1 hour' \
-                 ORDER BY time DESC LIMIT 1"
+                "SELECT volume, time FROM ( \
+                     SELECT dhw_volume_v1::float8 AS volume, time FROM multical \
+                     WHERE time >= now() - interval '1 hour' ORDER BY time DESC LIMIT 1 \
+                 ) AS latest WHERE volume IS NOT NULL"
                     .to_string(),
                 "SELECT dhw_t1, time FROM multical \
                  WHERE time >= now() - interval '1 hour' \
@@ -3323,7 +3489,7 @@ gap_dissolved = 2.0
         s.full_litres = 177.0;
         s.remaining = 5.0;
         s.volume_at_reset = 0.0;
-        s.was_charging = false;
+        s.charge_observation = ChargeObservation::Idle;
         s.current_t1 = 0.0;
         s.current_hwc = 0.0;
         s.effective_t1 = 0.0;
@@ -3334,7 +3500,7 @@ gap_dissolved = 2.0
 
         assert_eq!(s.remaining, 111.0);
         assert_eq!(s.volume_at_reset, 934.0);
-        assert!(!s.was_charging);
+        assert_eq!(s.charge_observation, ChargeObservation::Idle);
         assert_eq!(s.current_t1, 49.5);
         assert_eq!(s.current_hwc, 46.0);
         assert_eq!(s.effective_t1, 49.5);
@@ -3351,9 +3517,518 @@ gap_dissolved = 2.0
 
         apply_startup_recovery(&mut s, 90.0, 1200.0, true, 47.0, 43.0);
 
-        assert!(s.was_charging);
+        assert_eq!(s.charge_observation, ChargeObservation::Charging);
         assert_eq!(s.t1_at_charge_start, 47.0);
         assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
+    }
+
+    // @lat: [[tests#DHW charge completion#Missing storage defers estimation]]
+    #[tokio::test]
+    async fn invalid_storage_cannot_change_crossover_completion_or_evidence() {
+        let _guard = dhw_http_test_lock().lock().await;
+        let state = test_app_state(dead_test_pg());
+        let failed_read = get_hwc_storage_temp().await; // connection refused by local eBUS fixture
+        assert_eq!(failed_read, None);
+        let cfg = test_cfg();
+        for crossover in [false, true] {
+            let mut s = state.dhw_state.lock().await;
+            *s = test_state();
+            s.charge_observation = ChargeObservation::Charging;
+            s.crossover_achieved = crossover;
+            let prior = if crossover {
+                DhwChargeState::ChargingUniform
+            } else {
+                DhwChargeState::ChargingBelow
+            };
+            s.charge_state = prior;
+            s.volume_at_reset = 900.0;
+            let tick = LiveDhwTick {
+                charge_status: ChargeStatus::Active,
+                volume_now: 910.0,
+                dhw_flow: 200.0,
+                t1_now: 47.0,
+                hwc_now: failed_read,
+            };
+            assert!(!apply_live_dhw_tick(&mut s, &cfg, tick));
+            for raw in [
+                "",
+                "ERR: no data",
+                "0",
+                "-1",
+                "NaN",
+                "inf",
+                "100",
+                "131077",
+                "2.15352e-41",
+            ] {
+                let storage = StorageTemp::parse(raw);
+                assert_eq!(storage, None, "{raw}");
+                let invalid = LiveDhwTick {
+                    charge_status: ChargeStatus::Idle,
+                    hwc_now: storage,
+                    ..tick
+                };
+                assert!(!apply_live_dhw_tick(&mut s, &cfg, invalid));
+                assert_eq!(s.crossover_achieved, crossover);
+                assert_eq!(s.charge_state, prior);
+                assert_eq!(s.remaining, 100.0);
+                assert_eq!(s.volume_at_reset, 900.0);
+                assert_eq!(s.current_hwc, 48.0);
+                assert_eq!(s.hwc_at_charge_end, 48.0);
+                assert_eq!(s.t1_at_charge_end, 50.0);
+                assert!(s.charge_end_time.is_none());
+                assert!(!s.drawing);
+            }
+            drop(s);
+            let Json(view) = api_hot_water(State(state.clone())).await;
+            assert_eq!(view["charge_state"], "unknown");
+            assert!(view["hwc_storage"].is_null() && view["remaining_litres"].is_null());
+
+            let mut s = state.dhw_state.lock().await;
+            assert!(apply_live_dhw_tick(
+                &mut s,
+                &cfg,
+                LiveDhwTick {
+                    charge_status: ChargeStatus::Idle,
+                    hwc_now: StorageTemp::parse(" 8.5 "),
+                    dhw_flow: 0.0,
+                    ..tick
+                }
+            ));
+            assert!(!s.storage_unavailable);
+            assert_eq!(s.hwc_at_charge_end, 8.5);
+            assert_eq!(s.volume_at_reset, 910.0);
+            assert_eq!(s.remaining, if crossover { s.full_litres } else { 100.0 });
+        }
+    }
+
+    // @lat: [[tests#DHW charge completion#Missing storage defers estimation]]
+    #[test]
+    fn missing_storage_at_startup_and_between_charges_does_not_reuse_evidence() {
+        let cfg = test_cfg();
+        let mut s = test_state();
+        s.charge_observation = ChargeObservation::Startup(None);
+        let tick = LiveDhwTick {
+            charge_status: ChargeStatus::Active,
+            volume_now: 150.0,
+            dhw_flow: 0.0,
+            t1_now: 49.0,
+            hwc_now: None,
+        };
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, tick));
+        assert!(matches!(
+            s.charge_observation,
+            ChargeObservation::Startup(_)
+        ));
+        assert_eq!(s.current_hwc, 48.0);
+        let valid = LiveDhwTick {
+            hwc_now: StorageTemp::parse("50"),
+            ..tick
+        };
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, valid));
+        assert!(!matches!(
+            s.charge_observation,
+            ChargeObservation::Startup(_)
+        ));
+        apply_live_dhw_tick(&mut s, &cfg, valid);
+        assert!(s.crossover_achieved);
+        assert!(!apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            LiveDhwTick {
+                charge_status: ChargeStatus::Idle,
+                ..tick
+            }
+        ));
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, tick));
+        // If the next usable reading arrives after this new charge also ends,
+        // neither the old crossover nor an unobserved new completion counts.
+        let mut missed = s.clone();
+        let remaining = missed.remaining;
+        let baseline = missed.volume_at_reset;
+        assert!(!apply_live_dhw_tick(
+            &mut missed,
+            &cfg,
+            LiveDhwTick {
+                charge_status: ChargeStatus::Idle,
+                volume_now: baseline,
+                ..valid
+            }
+        ));
+        assert_eq!(missed.charge_state, DhwChargeState::Standby);
+        assert!(!missed.crossover_achieved);
+        assert_eq!(missed.remaining, remaining);
+        assert_eq!(missed.volume_at_reset, baseline);
+
+        apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            LiveDhwTick {
+                hwc_now: StorageTemp::parse("12"),
+                ..tick
+            },
+        );
+        assert!(!s.crossover_achieved);
+        assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
+    }
+
+    fn idle_without_storage(volume_now: f64) -> LiveDhwTick {
+        LiveDhwTick {
+            charge_status: ChargeStatus::Idle,
+            volume_now,
+            t1_now: 50.0,
+            hwc_now: None,
+            dhw_flow: 0.0,
+        }
+    }
+
+    // @lat: [[tests#DHW charge completion#Missing storage defers estimation]]
+    #[test]
+    fn deferred_meter_charge_completion_counts_draw_since_confirmed_end() {
+        for crossover in [true, false] {
+            let mut s = tracked_crossover_state();
+            s.crossover_achieved = crossover;
+            let cfg = test_cfg();
+            let end = idle_without_storage(1000.0);
+            assert!(!apply_live_dhw_tick(&mut s, &cfg, end));
+            assert!(!apply_live_dhw_tick(
+                &mut s,
+                &cfg,
+                idle_without_storage(1030.0)
+            ));
+            let recovered = LiveDhwTick {
+                hwc_now: Some(StorageTemp(45.0)), // sharp gap if no crossover
+                ..idle_without_storage(1050.0)
+            };
+            assert!(apply_live_dhw_tick(&mut s, &cfg, recovered));
+            assert_eq!(s.remaining, if crossover { 127.0 } else { 50.0 });
+        }
+    }
+
+    // @lat: [[tests#DHW startup#Startup recovery hydrates cached sensors and volume offset]]
+    #[test]
+    fn deferred_meter_startup_counts_draw_since_first_fresh_read() {
+        let mut s = test_state();
+        s.charge_observation = ChargeObservation::Startup(None);
+        s.remaining = 150.0;
+        let cfg = test_cfg();
+        let ts = "2026-01-02T00:00:00Z";
+        update_multical_status(&mut s, ts, "", ""); // fresh volume even without T1
+        assert!(!apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            idle_without_storage(1000.0)
+        ));
+        update_multical_status(&mut s, ts, ts, "");
+        assert!(!apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            idle_without_storage(1010.0)
+        ));
+        apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            LiveDhwTick {
+                hwc_now: Some(StorageTemp(45.0)),
+                ..idle_without_storage(1020.0)
+            },
+        );
+        assert_eq!(s.remaining, 130.0);
+        assert_eq!(s.volume_at_reset, 973.0);
+    }
+
+    // @lat: [[tests#DHW charge completion#Missing storage defers estimation]]
+    #[test]
+    fn deferred_meter_missing_register_cannot_supply_a_baseline() {
+        for startup in [false, true] {
+            let mut s = tracked_crossover_state();
+            if startup {
+                s.charge_observation = ChargeObservation::Startup(None);
+            }
+            s.remaining = 150.0;
+            let cfg = test_cfg();
+            let ts = "2026-01-02T00:00:00Z";
+            update_multical_status(&mut s, "", ts, "");
+            assert!(!apply_live_dhw_tick(
+                &mut s,
+                &cfg,
+                idle_without_storage(0.0)
+            ));
+            update_multical_status(&mut s, ts, ts, "");
+            apply_live_dhw_tick(
+                &mut s,
+                &cfg,
+                LiveDhwTick {
+                    hwc_now: Some(StorageTemp(45.0)),
+                    ..idle_without_storage(1050.0)
+                },
+            );
+            assert_eq!(s.remaining, if startup { 150.0 } else { 177.0 });
+        }
+    }
+
+    const CHARGE_PUMP_IDLE: &[u8] = b"50.0;37.5;8.0;55.0;49.0;off";
+    const CHARGE_PUMP_ACTIVE: &[u8] = b"50.0;37.5;8.0;55.0;49.0;hwc";
+
+    async fn read_charge_tick(replies: Option<[&'static [u8]; 2]>) -> LiveDhwTick {
+        let fixture = if let Some([sfmode, status]) = replies {
+            let commands = Arc::new(StdMutex::new(Vec::new()));
+            let responses = Arc::new(std::collections::HashMap::from([
+                ("read -f -c 700 HwcSFMode".to_string(), sfmode),
+                ("read -f -c hmu Status01".to_string(), status),
+            ]));
+            let server = spawn_ebusd_test_server(responses, commands.clone()).await;
+            Some((server, commands))
+        } else {
+            None // both local connections refused
+        };
+
+        let charge_status = read_charge_status().await;
+        if let Some((server, commands)) = fixture {
+            server.await.expect("charge status fixture");
+            assert_eq!(
+                commands.lock().unwrap().as_slice(),
+                ["read -f -c 700 HwcSFMode", "read -f -c hmu Status01"]
+            );
+        }
+        LiveDhwTick {
+            charge_status,
+            volume_now: 1020.0,
+            t1_now: 47.0,
+            hwc_now: Some(StorageTemp(46.0)),
+            dhw_flow: 0.0,
+        }
+    }
+
+    fn tracked_crossover_state() -> DhwState {
+        let mut s = test_state();
+        s.charge_observation = ChargeObservation::Charging;
+        s.charge_state = DhwChargeState::ChargingUniform;
+        s.crossover_achieved = true;
+        s.volume_at_reset = 1000.0;
+        s.t1_at_charge_start = 50.0;
+        s
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Unknown charge status holds the estimate]]
+    #[tokio::test]
+    async fn charge_status_read_failure_holds_tracked_charge() {
+        let _guard = dhw_http_test_lock().lock().await;
+        let mut s = tracked_crossover_state();
+        let before = dhw_write_row(&s);
+        let tick = read_charge_tick(None).await;
+        assert!(
+            !apply_live_dhw_tick(&mut s, &test_cfg(), tick),
+            "status connection failures must not complete or persist a charge"
+        );
+        assert_eq!(s.charge_observation, ChargeObservation::Charging);
+        assert_eq!(s.volume_at_reset, 1000.0);
+        assert!(s.charge_end_time.is_none());
+        // Storage remains visible as separately measured telemetry.
+        assert_eq!(s.current_hwc, 46.0);
+        assert_eq!(
+            dhw_write_row(&s),
+            DhwWriteRow {
+                hwc_storage: 46.0,
+                ..before
+            }
+        );
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Unknown charge status holds the estimate]]
+    #[tokio::test]
+    async fn charge_status_malformed_or_partial_reads_do_not_establish_idle() {
+        let _guard = dhw_http_test_lock().lock().await;
+        let cfg = test_cfg();
+        for replies in [
+            [b"ERR: no data" as &[u8], CHARGE_PUMP_IDLE],
+            [b"auto", b"50.0;37.5;8.0;55.0;49.0;unexpected"],
+            [b"auto", b"ERR: no data;off"],
+            [b"auto", b"50.0;bad;8.0;55.0;49.0;off"],
+            [b"auto", b"50.0;37.5;8.0;55.0;49.0;off;extra"],
+            [b"auto", b"ERR: no data;hwc"],
+            [b"auto", b"\xff"],
+            [b"\xff", CHARGE_PUMP_IDLE],
+            [b"", b""],
+        ] {
+            let state = test_app_state(dead_test_pg());
+            let tick = read_charge_tick(Some(replies)).await;
+            {
+                let mut s = state.dhw_state.lock().await;
+                *s = tracked_crossover_state();
+                assert!(
+                    !apply_live_dhw_tick(&mut s, &cfg, tick),
+                    "unusable charge status must not trigger a write: {replies:?}"
+                );
+                assert_eq!(s.charge_observation, ChargeObservation::Charging);
+                assert_eq!(s.volume_at_reset, 1000.0);
+            }
+            let Json(view) = api_hot_water(State(state)).await;
+            assert_eq!(view["charge_state"], "unknown", "{replies:?}");
+            assert_eq!(view["charge_status_unavailable"], true);
+            assert_eq!(view["multical_stale"], false);
+            assert_eq!(view["storage_unavailable"], false);
+            assert_eq!(view["hwc_storage"], 46.0);
+            for field in [
+                "remaining_litres",
+                "effective_t1",
+                "t1",
+                "crossover_achieved",
+            ] {
+                assert_eq!(view.get(field), Some(&serde_json::Value::Null), "{field}");
+            }
+        }
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Either valid positive status establishes charging]]
+    #[tokio::test]
+    async fn charge_status_either_valid_positive_updates_charge_tracking() {
+        let _guard = dhw_http_test_lock().lock().await;
+        let cfg = test_cfg();
+        for replies in [
+            [b"load" as &[u8], b"ERR: no data"],
+            [b"load", b"\xff"],
+            [b"ERR: no data", CHARGE_PUMP_ACTIVE],
+            [b"\xff", b"50.0;37.5;-;-;-;hwc"],
+        ] {
+            let mut s = test_state();
+            let tick = read_charge_tick(Some(replies)).await;
+            s.volume_at_reset = tick.volume_now;
+            assert!(!apply_live_dhw_tick(&mut s, &cfg, tick));
+            assert_eq!(s.charge_observation, ChargeObservation::Charging);
+            assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
+            assert_eq!(s.t1_at_charge_start, tick.t1_now);
+        }
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Charge tracking recovers after an unknown status]]
+    #[tokio::test]
+    async fn charge_status_recovers_on_fresh_meter_without_restarting_active_charge() {
+        let _guard = dhw_http_test_lock().lock().await;
+        let cfg = test_cfg();
+        let mut s = tracked_crossover_state();
+        update_multical_status(&mut s, "", "", "");
+        assert!(!apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            read_charge_tick(None).await
+        ));
+
+        let timestamp = "2026-01-02T00:00:00Z";
+        update_multical_status(&mut s, timestamp, timestamp, timestamp);
+        let active = read_charge_tick(Some([b"auto", CHARGE_PUMP_ACTIVE])).await;
+        s.volume_at_reset = active.volume_now;
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, active));
+        assert_eq!(
+            s.t1_at_charge_start, 50.0,
+            "must not restart the tracked charge"
+        );
+        assert!(s.crossover_achieved);
+        assert_eq!(s.charge_state, DhwChargeState::ChargingUniform);
+
+        let idle = read_charge_tick(Some([b"auto", CHARGE_PUMP_IDLE])).await;
+        assert!(apply_live_dhw_tick(&mut s, &cfg, idle));
+        assert_eq!(s.remaining, s.full_litres);
+        assert_eq!(s.charge_observation, ChargeObservation::Idle);
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Charge tracking recovers after an unknown status]]
+    #[tokio::test]
+    async fn charge_status_recovery_waits_for_missing_meter_without_consuming_pending_end() {
+        let _guard = dhw_http_test_lock().lock().await;
+        let cfg = test_cfg();
+        let mut s = tracked_crossover_state();
+        let idle = read_charge_tick(Some([b"auto", CHARGE_PUMP_IDLE])).await;
+        let timestamp = "2026-01-02T00:00:00Z";
+        update_multical_status(&mut s, "", timestamp, "");
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+        assert!(matches!(
+            s.charge_observation,
+            ChargeObservation::EndPending(_)
+        ));
+
+        update_multical_status(&mut s, timestamp, timestamp, "");
+        let unknown = read_charge_tick(Some([b"ERR: no data", CHARGE_PUMP_IDLE])).await;
+        assert!(
+            !apply_live_dhw_tick(&mut s, &cfg, unknown),
+            "fresh meter data alone must not consume a pending completion"
+        );
+        assert!(matches!(
+            s.charge_observation,
+            ChargeObservation::EndPending(_)
+        ));
+
+        update_multical_status(&mut s, timestamp, "", "");
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+        assert!(matches!(
+            s.charge_observation,
+            ChargeObservation::EndPending(_)
+        ));
+        assert_eq!(s.volume_at_reset, 1000.0);
+        assert!(s.charge_end_time.is_none());
+
+        update_multical_status(&mut s, timestamp, timestamp, "");
+        assert!(apply_live_dhw_tick(&mut s, &cfg, idle));
+        assert_eq!(s.remaining, s.full_litres);
+        assert_eq!(s.volume_at_reset, idle.volume_now);
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Multical freshness is independent of charge status]]
+    #[tokio::test]
+    async fn charge_status_unknown_does_not_mask_stale_meter_or_refresh_model() {
+        let _guard = dhw_http_test_lock().lock().await;
+        let cfg = test_cfg();
+        let state = test_app_state(dead_test_pg());
+        let timestamp = "2026-01-02T00:00:00Z";
+        let tick = read_charge_tick(None).await;
+        {
+            let mut s = state.dhw_state.lock().await;
+            *s = tracked_crossover_state();
+            update_multical_status(&mut s, "", "", timestamp);
+            assert!(!apply_live_dhw_tick(&mut s, &cfg, tick));
+            assert_eq!(
+                s.charge_observation,
+                ChargeObservation::Charging,
+                "unknown status must not invent an end while Multical is stale"
+            );
+            assert_eq!(s.volume_at_reset, 1000.0);
+        }
+        let Json(view) = api_hot_water(State(state)).await;
+        assert_eq!(view["charge_state"], "unknown");
+        assert_eq!(view["charge_status_unavailable"], true);
+        assert_eq!(view["multical_stale"], true);
+        assert_eq!(view["timestamp"], "2026-01-02T00:00:00+00:00");
+        assert_eq!(view["hwc_storage"], 46.0);
+        assert!(view["remaining_litres"].is_null());
+    }
+
+    // @lat: [[tests#DHW startup#Unknown charge status defers startup recovery]]
+    #[tokio::test]
+    async fn charge_status_unknown_defers_startup_recovery() {
+        let _guard = dhw_http_test_lock().lock().await;
+        let cfg = test_cfg();
+        let mut s = test_state();
+        s.charge_observation = ChargeObservation::Startup(None);
+        assert!(!apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            read_charge_tick(None).await
+        ));
+        assert!(
+            matches!(s.charge_observation, ChargeObservation::Startup(_)),
+            "charge status is required at startup"
+        );
+        assert_eq!(s.volume_at_reset, 0.0);
+        let idle = read_charge_tick(Some([b"idle", b"50.0;37.5;-;-;-;overrun"])).await;
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+        assert!(!matches!(
+            s.charge_observation,
+            ChargeObservation::Startup(_)
+        ));
+        assert_eq!(s.volume_at_reset, 943.0);
+        assert_eq!(s.charge_observation, ChargeObservation::Idle);
     }
 
     // @lat: [[tests#DHW loop orchestration#Charge start captures T1 baseline and resets crossover tracking]]
@@ -3361,7 +4036,7 @@ gap_dissolved = 2.0
     fn live_tick_charge_start_captures_t1_baseline_and_resets_crossover_tracking() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.was_charging = false;
+        s.charge_observation = ChargeObservation::Idle;
         s.crossover_achieved = true;
         s.charge_state = DhwChargeState::Standby;
         s.t1_at_charge_start = 0.0;
@@ -3371,10 +4046,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: true,
+                charge_status: ChargeStatus::Active,
                 volume_now: 1000.0,
                 t1_now: 46.5,
-                hwc_now: 42.0,
+                hwc_now: Some(StorageTemp(42.0)),
                 dhw_flow: 0.0,
             },
         );
@@ -3383,7 +4058,7 @@ gap_dissolved = 2.0
         assert_eq!(s.t1_at_charge_start, 46.5);
         assert!(!s.crossover_achieved);
         assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
-        assert!(s.was_charging);
+        assert_eq!(s.charge_observation, ChargeObservation::Charging);
     }
 
     // @lat: [[tests#DHW loop orchestration#Crossover at the charge start threshold promotes uniform charging]]
@@ -3391,7 +4066,7 @@ gap_dissolved = 2.0
     fn live_tick_crossover_at_charge_start_threshold_promotes_uniform_charging() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.was_charging = true;
+        s.charge_observation = ChargeObservation::Charging;
         s.crossover_achieved = false;
         s.charge_state = DhwChargeState::ChargingBelow;
         s.t1_at_charge_start = 45.0;
@@ -3401,10 +4076,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: true,
+                charge_status: ChargeStatus::Active,
                 volume_now: 1000.0,
                 t1_now: 47.0,
-                hwc_now: 45.0,
+                hwc_now: Some(StorageTemp(45.0)),
                 dhw_flow: 0.0,
             },
         );
@@ -3412,7 +4087,7 @@ gap_dissolved = 2.0
         assert!(!should_write);
         assert!(s.crossover_achieved);
         assert_eq!(s.charge_state, DhwChargeState::ChargingUniform);
-        assert!(s.was_charging);
+        assert_eq!(s.charge_observation, ChargeObservation::Charging);
     }
 
     // @lat: [[tests#DHW loop orchestration#Achieved crossover stays uniform for the rest of the charge]]
@@ -3420,7 +4095,7 @@ gap_dissolved = 2.0
     fn live_tick_achieved_crossover_stays_uniform_for_the_rest_of_the_charge() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.was_charging = true;
+        s.charge_observation = ChargeObservation::Charging;
         s.crossover_achieved = true;
         s.charge_state = DhwChargeState::ChargingUniform;
         s.t1_at_charge_start = 45.0;
@@ -3430,10 +4105,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: true,
+                charge_status: ChargeStatus::Active,
                 volume_now: 1000.0,
                 t1_now: 46.0,
-                hwc_now: 43.0,
+                hwc_now: Some(StorageTemp(43.0)),
                 dhw_flow: 0.0,
             },
         );
@@ -3441,7 +4116,7 @@ gap_dissolved = 2.0
         assert!(!should_write);
         assert!(s.crossover_achieved);
         assert_eq!(s.charge_state, DhwChargeState::ChargingUniform);
-        assert!(s.was_charging);
+        assert_eq!(s.charge_observation, ChargeObservation::Charging);
     }
 
     // @lat: [[tests#DHW loop orchestration#Steady charging without draw or completion does not request persistence]]
@@ -3449,7 +4124,7 @@ gap_dissolved = 2.0
     fn live_tick_steady_charging_without_draw_or_completion_does_not_request_persistence() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.was_charging = true;
+        s.charge_observation = ChargeObservation::Charging;
         s.crossover_achieved = false;
         s.charge_state = DhwChargeState::ChargingBelow;
         s.t1_at_charge_start = 45.0;
@@ -3460,16 +4135,16 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: true,
+                charge_status: ChargeStatus::Active,
                 volume_now: 1000.0,
                 t1_now: 46.5,
-                hwc_now: 44.0,
+                hwc_now: Some(StorageTemp(44.0)),
                 dhw_flow: 0.0,
             },
         );
 
         assert!(!should_write);
-        assert!(s.was_charging);
+        assert_eq!(s.charge_observation, ChargeObservation::Charging);
         assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
         assert_eq!(s.remaining, 150.0);
         assert_eq!(s.volume_at_reset, 1000.0);
@@ -3480,7 +4155,7 @@ gap_dissolved = 2.0
     fn live_tick_charge_end_resets_volume_and_requests_a_write() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.was_charging = true;
+        s.charge_observation = ChargeObservation::Charging;
         s.crossover_achieved = true;
         s.hwc_crash_detected = true;
         s.volume_at_reset = 900.0;
@@ -3490,10 +4165,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: false,
+                charge_status: ChargeStatus::Idle,
                 volume_now: 1040.0,
                 t1_now: 51.0,
-                hwc_now: 49.0,
+                hwc_now: Some(StorageTemp(49.0)),
                 dhw_flow: 0.0,
             },
         );
@@ -3503,7 +4178,7 @@ gap_dissolved = 2.0
         assert_eq!(s.volume_at_reset, 1040.0);
         assert!(!s.hwc_crash_detected);
         assert_eq!(s.charge_state, DhwChargeState::Full);
-        assert!(!s.was_charging);
+        assert_eq!(s.charge_observation, ChargeObservation::Idle);
     }
 
     // @lat: [[tests#DHW loop orchestration#Draw start snapshots temperatures and clears prior crash state]]
@@ -3519,10 +4194,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: false,
+                charge_status: ChargeStatus::Idle,
                 volume_now: volume_at_reset,
                 t1_now: 48.5,
-                hwc_now: 44.5,
+                hwc_now: Some(StorageTemp(44.5)),
                 dhw_flow: cfg.draw_flow_min + 1.0,
             },
         );
@@ -3553,10 +4228,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: false,
+                charge_status: ChargeStatus::Idle,
                 volume_now: volume_at_reset,
                 t1_now: 48.5,
-                hwc_now: 44.5,
+                hwc_now: Some(StorageTemp(44.5)),
                 dhw_flow: cfg.draw_flow_min,
             },
         );
@@ -3567,7 +4242,10 @@ gap_dissolved = 2.0
         assert_eq!(s.remaining, original_remaining);
         assert_eq!(s.t1_pre_draw, original_t1_pre_draw);
         assert_eq!(s.hwc_pre_draw, original_hwc_pre_draw);
-        assert!(s.effective_t1 < 50.0, "standby decay should still run when not drawing");
+        assert!(
+            s.effective_t1 < 50.0,
+            "standby decay should still run when not drawing"
+        );
     }
 
     // @lat: [[tests#DHW loop orchestration#Draw start with volume advance requests a write]]
@@ -3583,10 +4261,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: false,
+                charge_status: ChargeStatus::Idle,
                 volume_now: 1012.0,
                 t1_now: 48.5,
-                hwc_now: 44.5,
+                hwc_now: Some(StorageTemp(44.5)),
                 dhw_flow: cfg.draw_flow_min + 5.0,
             },
         );
@@ -3614,10 +4292,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: false,
+                charge_status: ChargeStatus::Idle,
                 volume_now: 1005.0,
                 t1_now: 49.0,
-                hwc_now: 46.0,
+                hwc_now: Some(StorageTemp(46.0)),
                 dhw_flow: cfg.draw_flow_min + 10.0,
             },
         );
@@ -3640,10 +4318,10 @@ gap_dissolved = 2.0
             &mut s,
             &cfg,
             LiveDhwTick {
-                charging: false,
+                charge_status: ChargeStatus::Idle,
                 volume_now: 1000.0,
                 t1_now: 49.0,
-                hwc_now: 47.0,
+                hwc_now: Some(StorageTemp(47.0)),
                 dhw_flow: 0.0,
             },
         );
@@ -3711,8 +4389,14 @@ gap_dissolved = 2.0
 
         let Json(resp) = api_heating_status(State(state)).await;
 
-        assert!(resp.get("ok").is_none(), "status errors must omit ok: {resp}");
-        assert!(resp["error"].as_str().is_some(), "status error text missing: {resp}");
+        assert!(
+            resp.get("ok").is_none(),
+            "status errors must omit ok: {resp}"
+        );
+        assert!(
+            resp["error"].as_str().is_some(),
+            "status error text missing: {resp}"
+        );
         assert_eq!(
             requests.lock().expect("recorded requests mutex").as_slice(),
             &[("GET /status".to_string(), None)]
@@ -3729,7 +4413,10 @@ gap_dissolved = 2.0
 
         let Json(resp) = api_heating_status(State(state)).await;
 
-        assert!(resp.get("ok").is_none(), "status should not include ok: {resp}");
+        assert!(
+            resp.get("ok").is_none(),
+            "status should not include ok: {resp}"
+        );
         assert!(
             resp["error"].as_str().is_some(),
             "status transport error missing: {resp}"
@@ -3800,14 +4487,14 @@ gap_dissolved = 2.0
         let server = spawn_heating_invalid_json_server(requests.clone()).await;
         let state = test_app_state(dead_test_pg());
 
-        let Json(resp) = api_heating_mode(
-            State(state),
-            axum::extract::Path("comfort".to_string()),
-        )
-        .await;
+        let Json(resp) =
+            api_heating_mode(State(state), axum::extract::Path("comfort".to_string())).await;
 
         assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(resp["error"].as_str().is_some(), "mode error text missing: {resp}");
+        assert!(
+            resp["error"].as_str().is_some(),
+            "mode error text missing: {resp}"
+        );
         assert_eq!(
             requests.lock().expect("recorded requests mutex").as_slice(),
             &[("POST /mode/comfort".to_string(), None)]
@@ -3822,14 +4509,14 @@ gap_dissolved = 2.0
         let _guard = heating_test_lock().lock().await;
         let state = test_app_state(dead_test_pg());
 
-        let Json(resp) = api_heating_mode(
-            State(state),
-            axum::extract::Path("comfort".to_string()),
-        )
-        .await;
+        let Json(resp) =
+            api_heating_mode(State(state), axum::extract::Path("comfort".to_string())).await;
 
         assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(resp["error"].as_str().is_some(), "mode transport error missing: {resp}");
+        assert!(
+            resp["error"].as_str().is_some(),
+            "mode transport error missing: {resp}"
+        );
     }
 
     #[tokio::test]
@@ -3843,7 +4530,10 @@ gap_dissolved = 2.0
         let Json(resp) = api_heating_away(State(state), Json(body.clone())).await;
 
         assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(resp["error"].as_str().is_some(), "away error text missing: {resp}");
+        assert!(
+            resp["error"].as_str().is_some(),
+            "away error text missing: {resp}"
+        );
         assert_eq!(
             requests.lock().expect("recorded requests mutex").as_slice(),
             &[("POST /mode/away".to_string(), Some(body))]
@@ -3862,7 +4552,10 @@ gap_dissolved = 2.0
         let Json(resp) = api_heating_away(State(state), Json(body)).await;
 
         assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(resp["error"].as_str().is_some(), "away transport error missing: {resp}");
+        assert!(
+            resp["error"].as_str().is_some(),
+            "away transport error missing: {resp}"
+        );
     }
 
     #[tokio::test]
@@ -3875,7 +4568,10 @@ gap_dissolved = 2.0
         let Json(resp) = api_heating_kill(State(state)).await;
 
         assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(resp["error"].as_str().is_some(), "kill error text missing: {resp}");
+        assert!(
+            resp["error"].as_str().is_some(),
+            "kill error text missing: {resp}"
+        );
         assert_eq!(
             requests.lock().expect("recorded requests mutex").as_slice(),
             &[("POST /kill".to_string(), None)]
@@ -3893,7 +4589,10 @@ gap_dissolved = 2.0
         let Json(resp) = api_heating_kill(State(state)).await;
 
         assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(resp["error"].as_str().is_some(), "kill transport error missing: {resp}");
+        assert!(
+            resp["error"].as_str().is_some(),
+            "kill transport error missing: {resp}"
+        );
     }
 
     // ── HTTP handler tests ───────────────────────────────────────────────
@@ -4074,7 +4773,10 @@ gap_dissolved = 2.0
         {
             let mut zs = state.z2m_state.lock().await;
             zs.insert("hall".to_string(), serde_json::json!({"state": true}));
-            zs.insert("landing".to_string(), serde_json::json!({"brightness": 128}));
+            zs.insert(
+                "landing".to_string(),
+                serde_json::json!({"brightness": 128}),
+            );
         }
 
         let Json(resp) = api_lights_state(State(state)).await;
@@ -4082,7 +4784,10 @@ gap_dissolved = 2.0
         assert_eq!(resp["ok"], serde_json::json!(true));
         assert_eq!(resp["lights"]["hall"]["on"], serde_json::json!(false));
         assert_eq!(resp["lights"]["landing"]["on"], serde_json::json!(false));
-        assert_eq!(resp["lights"]["top_landing"]["on"], serde_json::json!(false));
+        assert_eq!(
+            resp["lights"]["top_landing"]["on"],
+            serde_json::json!(false)
+        );
     }
 
     // @lat: [[tests#HTTP API#Hot water endpoint returns the current DHW snapshot]]
@@ -4270,7 +4975,7 @@ gap_dissolved = 2.0
                 "charging": false,
                 "sfmode": "",
                 "t1_hot": 0.0,
-                "cylinder_temp": 0.0,
+                "cylinder_temp": null,
                 "return_temp": 0.0,
                 "target_temp": 0.0,
             })
@@ -4315,7 +5020,7 @@ gap_dissolved = 2.0
         assert_eq!(resp["t1_hot"], serde_json::json!(49.75));
         assert_eq!(resp["return_temp"], serde_json::json!(38.5));
         assert_eq!(resp["target_temp"], serde_json::json!(0.0));
-        assert_eq!(resp["cylinder_temp"], serde_json::json!(0.0));
+        assert!(resp["cylinder_temp"].is_null());
         assert_eq!(
             commands.lock().expect("recorded commands mutex").as_slice(),
             &[
@@ -4330,6 +5035,125 @@ gap_dissolved = 2.0
     }
 
     // ── Motion automation tests ─────────────────────────────────────────
+
+    // @lat: [[tests#Zigbee stream recovery#Quiet and stalled connected peers]]
+    #[tokio::test]
+    async fn quiet_z2m_session_probes_and_reconnects_only_without_fresh_events() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+        // Use real loopback I/O but advance only the session deadlines in virtual time.
+        async fn elapse(duration: Duration) {
+            tokio::time::pause();
+            tokio::time::advance(duration).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+        }
+        async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+            let (peer, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(peer).await.unwrap()
+        }
+        async fn read_topic(peer: &mut WebSocketStream<TcpStream>) -> String {
+            let frame = peer.next().await.unwrap().unwrap().into_text().unwrap();
+            serde_json::from_str::<Z2mMessage>(&frame).unwrap().topic
+        }
+        // Pong orders all preceding frames before the next clock advance.
+        async fn sync_peer(peer: &mut WebSocketStream<TcpStream>) {
+            peer.send(Message::Ping(vec![1].into())).await.unwrap();
+            assert!(matches!(peer.next().await, Some(Ok(Message::Pong(_)))));
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api", listener.local_addr().unwrap());
+        let (tx, _) = broadcast::channel(8);
+        let cache = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let controller = tokio::spawn(async move {
+            z2m_connection_loop(&url, test_automation_state(), tx, cache).await;
+        });
+
+        // Timeouts around I/O run on real time (not across virtual clock jumps).
+        let bound = Duration::from_secs(2);
+        let mut peer = tokio::time::timeout(bound, accept(&listener))
+            .await
+            .unwrap();
+        tokio::time::timeout(bound, sync_peer(&mut peer))
+            .await
+            .unwrap();
+        elapse(Z2M_IDLE - Duration::from_secs(10)).await;
+        peer.send(Message::text(
+            r#"{"topic":"thermometer","payload":{"temperature":18}}"#,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(bound, sync_peer(&mut peer))
+            .await
+            .unwrap();
+        elapse(Duration::from_secs(15)).await;
+        // A stale original deadline would send a probe before this Pong.
+        tokio::time::timeout(bound, sync_peer(&mut peer))
+            .await
+            .unwrap();
+
+        elapse(Z2M_IDLE).await;
+        assert_eq!(
+            tokio::time::timeout(bound, read_topic(&mut peer))
+                .await
+                .unwrap(),
+            "bridge/request/health_check"
+        );
+        peer.send(Message::text(r#"{"topic":"bridge/response/health_check","payload":{"status":"ok","data":{"healthy":true}}}"#)).await.unwrap();
+        tokio::time::timeout(bound, sync_peer(&mut peer))
+            .await
+            .unwrap();
+        elapse(Z2M_REPLY_TIMEOUT + RECONNECT_DELAY).await;
+        tokio::time::timeout(bound, sync_peer(&mut peer))
+            .await
+            .unwrap();
+
+        elapse(Z2M_IDLE).await;
+        assert_eq!(
+            tokio::time::timeout(bound, read_topic(&mut peer))
+                .await
+                .unwrap(),
+            "bridge/request/health_check"
+        );
+        // No bridge events, despite a connected peer and working control frames.
+        peer.send(Message::text("malformed")).await.unwrap();
+        peer.send(Message::text(
+            r#"{"topic":"bridge/request/health_check","payload":{}}"#,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(bound, sync_peer(&mut peer))
+            .await
+            .unwrap();
+        elapse(Z2M_REPLY_TIMEOUT).await;
+        let closed = tokio::time::timeout(bound, peer.next()).await.unwrap();
+        assert!(matches!(
+            closed,
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ));
+
+        elapse(RECONNECT_DELAY).await;
+        let mut fresh = tokio::time::timeout(bound, accept(&listener))
+            .await
+            .unwrap();
+        fresh
+            .send(Message::text(
+                r#"{"topic":"hall_motion","payload":{"illuminance":10,"occupancy":true}}"#,
+            ))
+            .await
+            .unwrap();
+        for light in MOTION_LIGHTS {
+            assert_eq!(
+                tokio::time::timeout(bound, read_topic(&mut fresh))
+                    .await
+                    .unwrap(),
+                format!("{light}/set")
+            );
+        }
+        controller.abort();
+    }
 
     // @lat: [[tests#HTTP API#Retained slashless Zigbee topics are cached for dashboard decisions]]
     #[tokio::test]
@@ -4718,7 +5542,9 @@ gap_dissolved = 2.0
         )
         .await;
 
-        let retry = cmd_rx.try_recv().expect("early OFF should trigger an ON retry");
+        let retry = cmd_rx
+            .try_recv()
+            .expect("early OFF should trigger an ON retry");
         assert_eq!(retry.topic, "landing/set");
         assert_eq!(retry.payload, serde_json::json!({"state": "ON"}));
 
@@ -4781,7 +5607,10 @@ gap_dissolved = 2.0
         drop(s);
 
         let zs = z2m_state.lock().await;
-        assert_eq!(zs.get("top_landing"), Some(&serde_json::json!({"state": "OFF"})));
+        assert_eq!(
+            zs.get("top_landing"),
+            Some(&serde_json::json!({"state": "OFF"}))
+        );
     }
 
     // @lat: [[tests#Motion lighting automation#Motion light ON does not suppress automation]]
@@ -5183,19 +6012,118 @@ gap_dissolved = 2.0
 
     // ── Real PostgreSQL integration tests ─────────────────────────────
     //
-    // Gated with #[ignore] — run with `cargo test -- --ignored` on a
-    // machine that can reach TimescaleDB at 10.0.1.230:5432.
-
-    /// Connect to the real PostgreSQL instance using z2m-hub.toml config.
-    /// Panics if unreachable — these tests are #[ignore]d for exactly that reason.
+    // Never load the service config or credentials for integration tests.
     async fn real_pg_client() -> tokio_postgres::Client {
-        let config = HubConfig::load(CONFIG_PATH);
-        let conn_str = config.database.to_connection_string();
-        let (client, connection) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
+        let config: tokio_postgres::Config = std::env::var("Z2M_TEST_PG_URL")
+            .expect("set Z2M_TEST_PG_URL for a seeded disposable TimescaleDB on 127.0.0.1")
+            .parse()
+            .expect("invalid disposable database URL");
+        assert!(
+            matches!(config.get_hosts(), [tokio_postgres::config::Host::Tcp(host)] if host == "127.0.0.1")
+                && config.get_hostaddrs().is_empty(),
+            "integration tests require a single loopback host"
+        );
+        let (client, connection) = config
+            .connect(tokio_postgres::NoTls)
             .await
-            .expect("connect to real PostgreSQL");
+            .expect("connect to disposable database");
         tokio::spawn(connection);
         client
+    }
+
+    // Keep the real poll and row decoder on one connection so the TEMP table
+    // shadows the fixture's seeded multical table without changing it.
+    #[async_trait]
+    impl PgAccess for tokio_postgres::Transaction<'_> {
+        async fn query_f64(&self, query: &str) -> (f64, String) {
+            query_pg_f64(self, query, &[]).await
+        }
+        async fn write_dhw(&self, s: &DhwState) {
+            write_dhw_to_pg(self, s).await;
+        }
+    }
+
+    async fn check_volume_row_recovery(first: Option<f64>) {
+        let mut client = real_pg_client().await;
+        let pg = client.transaction().await.unwrap();
+        pg.batch_execute(
+            "CREATE TEMP TABLE multical (time timestamptz, dhw_volume_v1 float8);
+            INSERT INTO multical VALUES (now() - interval '2 minutes', 0)",
+        )
+        .await
+        .unwrap();
+        pg.execute(
+            "INSERT INTO multical VALUES (now() - interval '1 minute', $1)",
+            &[&first],
+        )
+        .await
+        .unwrap();
+        let (volume, first_ts) = get_current_volume(&pg).await;
+        let t1_ts = chrono::Utc::now().to_rfc3339();
+        let mut startup = test_state();
+        startup.charge_observation = ChargeObservation::Startup(None);
+        startup.remaining = 150.0;
+        let mut completion = tracked_crossover_state();
+        for state in [&mut startup, &mut completion] {
+            update_multical_status(state, &first_ts, &t1_ts, "");
+            assert!(!apply_live_dhw_tick(
+                state,
+                &test_cfg(),
+                idle_without_storage(volume)
+            ));
+        }
+        pg.batch_execute("INSERT INTO multical VALUES (now(), 20)")
+            .await
+            .unwrap();
+        let (volume, ts) = get_current_volume(&pg).await;
+        assert_eq!(volume, 20.0);
+        assert!(!ts.is_empty());
+        for state in [&mut startup, &mut completion] {
+            update_multical_status(state, &ts, &ts, "");
+            apply_live_dhw_tick(
+                state,
+                &test_cfg(),
+                LiveDhwTick {
+                    hwc_now: Some(StorageTemp(45.0)),
+                    ..idle_without_storage(volume)
+                },
+            );
+        }
+        let draw = if first.is_some() { 20.0 } else { 0.0 };
+        assert_eq!(startup.remaining, 150.0 - draw);
+        assert_eq!(completion.remaining, completion.full_litres - draw);
+        assert_eq!(!first_ts.is_empty(), first.is_some());
+        pg.rollback().await.unwrap();
+    }
+
+    // @lat: [[tests#Real PostgreSQL integration#Volume row validity during deferred recovery]]
+    #[tokio::test]
+    #[ignore]
+    async fn pg_null_volume_cannot_anchor_recovery() {
+        check_volume_row_recovery(None).await;
+    }
+
+    // @lat: [[tests#Real PostgreSQL integration#Volume row validity during deferred recovery]]
+    #[tokio::test]
+    #[ignore]
+    async fn pg_measured_zero_volume_can_anchor_recovery() {
+        check_volume_row_recovery(Some(0.0)).await;
+    }
+
+    // @lat: [[tests#Real PostgreSQL integration#Volume row validity during deferred recovery]]
+    #[tokio::test]
+    #[ignore]
+    async fn pg_undecodable_volume_is_unavailable() {
+        let mut client = real_pg_client().await;
+        let pg = client.transaction().await.unwrap();
+        pg.batch_execute(
+            "CREATE TEMP TABLE multical (time timestamptz, dhw_volume_v1 text);
+            INSERT INTO multical VALUES (now(), 'no reading')",
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_current_volume(&pg).await, (0.0, String::new()));
+        pg.rollback().await.unwrap();
     }
 
     // @lat: [[tests#Real PostgreSQL integration#Row decoding returns f64 and timestamp string]]

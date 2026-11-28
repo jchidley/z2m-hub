@@ -12,9 +12,17 @@ The DHW loop polls all required signals every 10 seconds.
 
 The model reads charge state from eBUS, `HwcStorageTemp` from eBUS, and T1, draw flow, and cumulative volume from PostgreSQL. If the required Multical-backed volume/T1 snapshot is missing, the service marks the hot-water view as stale/unknown instead of presenting persisted litres as if they were live. The dashboard renders that state distinctly rather than as an empty tank so operators can tell the difference between "unknown" and genuinely exhausted hot water. The shared state for this model lives in `DhwState`, while the highest-value state transitions now sit in small pure charge-completion and draw-tracking helpers that the loop calls after polling.
 
+Storage is usable only for a numeric reading strictly between 0°C and 100°C, excluding subnormal-scale float32 values. These broad bounds reject the observed zero and 131,077°C faults without treating a cool cylinder as a sensor failure. A missing, malformed or failed read is unavailable, not zero.
+
+Without a usable storage reading the estimate is unknown. Hold the last valid snapshot: do not classify crossover or completion, apply draw caps, reset the volume offset, or write a DHW row. Startup recovery waits for usable storage as well as fresh Multical inputs. If a tracked charge ends during the gap, use the first usable idle sample for completion; retain the first fresh volume register at or after the observed end and subtract any subsequent draw from the completion estimate. If another charge starts first, discard the pending end and its meter reading, and establish a new baseline if the new charge is still active. A whole charge missed during the gap earns no completion credit. This does not reconstruct events missed between polls or correct historical rows.
+
 ## Charge detection
 
-A charge is active when either the Vaillant SF mode is `load` or `Status01` reports pump state `hwc`.
+A charge is active when either the Vaillant SF mode is `load` or a valid `Status01` reports pump state `hwc`, even if the other read fails.
+
+Idle requires both a recognized non-load mode and a valid non-DHW pump state. A failed, missing, or malformed reply without a valid positive leaves charge status unknown.
+
+With unknown charge status, hold the estimate and charge evidence without recording a start or end, applying draw or cooling logic, or persisting. Storage and Multical availability still update independently. When status returns, a valid idle tick can complete the tracked charge if the other inputs are usable; otherwise the observed end waits for those inputs. If status returns active and no idle was observed, tracking continues from the existing baseline. If a known idle-to-active transition was observed while other inputs were unavailable, the gap rules above apply.
 
 On a charge start, the loop snapshots `t1_at_charge_start` and begins watching for crossover. While charging, the state is `charging_below` until crossover happens and `charging_uniform` after it does.
 
@@ -69,4 +77,4 @@ The runtime contract is one-way and defensive: a sane database recommendation ma
 
 A process restart must reconstruct DHW tracking from persisted PostgreSQL state without operator intervention.
 
-On startup, z2m-hub reloads the latest `remaining_litres` row from `dhw`, combines it with the current Multical cumulative volume register, and reconstructs `volume_at_reset` so draw tracking resumes from the right offset instead of treating the next shower as a fresh cylinder. If startup cannot get a fresh enough Multical volume/T1 snapshot, it defers that offset reconstruction until fresh telemetry returns and keeps the dashboard in a stale/unknown state meanwhile. If the persisted row is missing or unusable, the broader fail-safe contract from [[constraints#Restart recovery assumptions]] still applies: the model can fall back to safe defaults and recover from new live readings.
+On startup, z2m-hub reloads the latest `remaining_litres` row from `dhw`, combines it with the current Multical cumulative volume register, and reconstructs `volume_at_reset` so draw tracking resumes from the right offset instead of treating the next shower as a fresh cylinder. The first fresh volume register anchors persisted litres, even if storage or T1 is missing. At recovery, subtract only the advance measured since that reading; never treat the zero returned for a missing register as a measurement. Startup defers offset reconstruction and keeps the dashboard unknown until charge status is known, storage temperature is usable, and the Multical volume/T1 snapshot is fresh. If the persisted row is missing or unusable, the broader fail-safe contract from [[constraints#Restart recovery assumptions]] still applies: the model can fall back to safe defaults and recover from new live readings.

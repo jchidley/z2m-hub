@@ -58,6 +58,12 @@ When a charge has achieved crossover, charge completion must restore `remaining`
 
 When crossover was not achieved, charge completion must delegate to the no-crossover gap model instead of forcing the tank to full.
 
+### Missing storage defers estimation
+
+A failed, missing or implausible storage read cannot classify a charge, reset litres, replace valid temperatures or request a write. A usable sample resumes estimation, without carrying crossover across a second observed charge.
+
+With a confirmed end at 1,000 L, an intermediate idle tick at 1,030 L and storage recovery at 1,050 L, the first estimate must subtract 50 L from either a full or partial refill. If volume was missing throughout the gap, no draw can be inferred.
+
 ## DHW draw tracking
 
 These specs cover the logic that subtracts drawn volume and then applies temperature-based safety caps during a draw.
@@ -210,6 +216,14 @@ When no shared off deadline is armed, timer-loop ticks must not publish OFF comm
 
 When the shared timer expires, the timer loop must clear `lights_off_at` before publishing OFF commands so the later Zigbee OFF confirmations are not mistaken for a user manual override and do not arm suppression.
 
+## Zigbee stream recovery
+
+A connected WebSocket needs fresh application events, but a quiet house does not need motion to keep the session alive.
+
+### Quiet and stalled connected peers
+
+A fresh device event postpones the idle probe. A bridge reply keeps a quiet session connected. Without a fresh event the controller reconnects, even if Pongs still arrive, then processes motion and sends commands on the new socket.
+
 ## HTTP API
 
 These specs cover the lightweight handler logic that translates cached state into dashboard responses and optimistic Zigbee commands.
@@ -276,7 +290,7 @@ If the ebusd TCP request itself fails, the endpoint must still return `{ "ok": f
 
 ### DHW status malformed numeric replies default only the affected fields
 
-If ebusd returns malformed numeric text for `HwcTempDesired` or `HwcStorageTemp`, the live DHW-status endpoint must default only those fields to `0.0`.
+If ebusd returns malformed numeric text for `HwcTempDesired` or `HwcStorageTemp`, the live DHW-status endpoint must return `0.0` for an invalid target and `null` for unavailable storage.
 
 It must preserve other successfully read fields such as `sfmode`, parsed `return_temp`, charging state, and PostgreSQL `t1_hot`.
 
@@ -382,13 +396,39 @@ For fixed full_litres and volume_now, higher remaining litres (less drawn) must 
 
 When startup reloads persisted litres plus live readings, it must repopulate the cached T1/Hwc values, effective top temperature, and reconstructed `volume_at_reset` in one step.
 
+Starting from 150 L persisted, a fresh register advancing by 20 L while storage is unavailable must yield 130 L on the first valid tick, even if T1 was missing on the first meter read.
+
 ### Startup recovery while charging captures the charge start baseline
 
-If the service restarts during an active charge, startup recovery must seed `t1_at_charge_start`, mark `was_charging`, and enter the `charging_below` state so crossover detection resumes correctly.
+If the service restarts during an active charge, startup recovery must seed `t1_at_charge_start`, record an active charge, and enter the `charging_below` state so crossover detection resumes correctly.
+
+### Unknown charge status defers startup recovery
+
+A failed eBUS status read at startup must leave the persisted litres and offset recovery pending even with fresh meter data and valid storage. A later known status with usable telemetry reconstructs the offset without requesting a write.
 
 ## DHW loop orchestration
 
 These specs cover the small pure orchestration helper that applies one live DHW polling tick to in-memory state.
+
+### Unknown charge status holds the estimate
+
+Transport failures, malformed responses, and a partial read with no valid positive must not complete a tracked charge, change model evidence, or request persistence.
+
+The hot-water endpoint reports unknown instead of returning cached derived fields; valid storage stays visible.
+
+### Either valid positive status establishes charging
+
+An explicit `load` or a structurally valid `Status01` with `hwc` starts charge tracking even if the other request fails or returns garbage.
+
+### Charge tracking recovers after an unknown status
+
+Recovery to active with a fresh meter keeps the existing tracked charge baseline and crossover.
+
+A confirmed end with missing meter data remains pending, and fresh meter data alone cannot consume that end while status is unknown. A confirmed idle tick with usable inputs completes the tracked charge only once.
+
+### Multical freshness is independent of charge status
+
+An unknown charge status must not invent a charge end while Multical is stale. The endpoint reports both outage flags and still exposes valid storage and the latest Multical timestamp.
 
 ### Charge start captures T1 baseline and resets crossover tracking
 
@@ -542,7 +582,7 @@ These specs cover the small parsing rules z2m-hub applies to ebusd text response
 
 ### Status01 hwc suffix marks charging
 
-A Status01 response ending in `;hwc` must be recognised as active DHW charging even when the sfmode string is not `load`.
+A valid six-field Status01 response ending in `;hwc` must be recognised as active DHW charging even when the sfmode string is not `load`.
 
 ### Sfmode load marks charging without hwc suffix
 
@@ -552,13 +592,13 @@ The DHW status snapshot must still report charging when `HwcSFMode` is `load` ev
 
 If Status01 does not contain a parseable return-temperature field, the parsed return temperature must fall back to `0.0` rather than failing the handler.
 
-### Hwc storage helper parses numeric replies and defaults to zero
+### Storage helper rejects unusable readings
 
-The direct `HwcStorageTemp` helper must parse a numeric ebusd reply as `f64` and fall back to `0.0` when ebusd returns malformed text.
+The direct `HwcStorageTemp` helper must accept numeric replies strictly between 0°C and 100°C, excluding subnormal-scale float32 values and return no temperature on a failed read or malformed reply.
 
 ### Charging helper treats either sfmode load or Status01 hwc as charging
 
-The direct charging helper must report charging when either `HwcSFMode` is `load` or `Status01` ends in `;hwc`, and report false only when both signals say idle.
+The direct charging helper reports active when either `HwcSFMode` is `load` or valid `Status01` reports pump state `hwc`, idle only when both signals are known and non-charging, and unknown otherwise.
 
 ### eBUS command sends one newline-terminated request and trims the reply
 
@@ -570,9 +610,17 @@ The direct charging helper must report charging when either `HwcSFMode` is `load
 
 ## Real PostgreSQL integration
 
-These specs require a live TimescaleDB instance and are gated with `#[ignore]`. Run them on the trusted dev/test machine with one-shot `PGPASSWORD=$(ak get timescaledb) cargo test -- --ignored`.
+Run these ignored tests against a disposable TimescaleDB on loopback, never against the service database.
+
+Set `Z2M_TEST_PG_URL` to the fixture connection URL (explicit host `127.0.0.1`); run `cargo test --locked -- --ignored`. Seed `multical`, `dhw`, and `dhw_capacity` with recent synthetic rows. The tests do not load the service config or credentials.
 
 All write-path live-PG tests must run inside a transaction and roll it back before finishing. They exist to verify typing and timestamp behaviour against the real schema, not to leave marker rows in the production `dhw` hypertable.
+
+### Volume row validity during deferred recovery
+
+Poll a temporary Multical table with a timestamped NULL as its newest row, then poll a valid register. Neither startup nor charge completion may infer a draw from the NULL or use an older row instead.
+
+Repeat with a measured zero: a later reading of 20 L must reduce each first recovered estimate by 20 L. A volume that cannot be converted to a number must return the same unavailable result as NULL.
 
 ### Row decoding returns f64 and timestamp string
 
