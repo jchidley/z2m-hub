@@ -700,15 +700,7 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
         .unwrap_or(0.0);
 
     // T1 (hot out) from emondhw Multical via PostgreSQL
-    let t1 = state
-        .pg
-        .query_f64(
-            "SELECT dhw_t1, time FROM multical \
-             WHERE time >= now() - interval '1 hour' \
-             ORDER BY time DESC LIMIT 1",
-        )
-        .await
-        .0;
+    let (t1, t1_ts) = get_current_t1(state.pg.as_ref()).await;
 
     // HwcStorageTemp — VR 10 NTC in cylinder dry pocket, above bottom coil
     let cylinder_temp = get_hwc_storage_temp().await;
@@ -717,7 +709,7 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
         "ok": true,
         "charging": charging,
         "sfmode": sfmode,
-        "t1_hot": t1,
+        "t1_hot": (!t1_ts.is_empty()).then_some(t1),
         "cylinder_temp": cylinder_temp,
         "return_temp": return_temp,
         "target_temp": target_temp
@@ -1087,13 +1079,13 @@ async function updateDhwStatus() {
       btn.className = 'boost-btn charging';
       let parts = [];
       if (d.cylinder_temp > 0) parts.push('Lower ' + d.cylinder_temp.toFixed(1) + '°C');
-      if (d.t1_hot > 0) parts.push('Top ' + d.t1_hot.toFixed(1) + '°C');
+      if (d.t1_hot != null) parts.push('Top ' + d.t1_hot.toFixed(1) + '°C');
       info.textContent = parts.join(' · ') || d.return_temp + '°C';
     } else {
       btn.textContent = 'Boost';
       btn.className = 'boost-btn';
       let parts = [];
-      if (d.t1_hot > 0) parts.push('Top ' + d.t1_hot.toFixed(1) + '°C');
+      if (d.t1_hot != null) parts.push('Top ' + d.t1_hot.toFixed(1) + '°C');
       if (d.cylinder_temp > 0) parts.push('Lower ' + d.cylinder_temp.toFixed(1) + '°C');
       info.textContent = parts.join(' · ');
     }
@@ -1251,13 +1243,18 @@ async fn get_current_volume(pg: &dyn PgAccess) -> (f64, String) {
     .await
 }
 
+const CURRENT_T1_QUERY: &str = "SELECT t1, time FROM ( \
+    SELECT dhw_t1::float8 AS t1, time FROM multical \
+    WHERE time >= now() - interval '1 hour' ORDER BY time DESC LIMIT 1 \
+    ) AS latest WHERE t1 IS NOT NULL";
+
 async fn get_current_t1(pg: &dyn PgAccess) -> (f64, String) {
-    pg.query_f64(
-        "SELECT dhw_t1, time FROM multical \
-         WHERE time >= now() - interval '1 hour' \
-         ORDER BY time DESC LIMIT 1",
-    )
-    .await
+    let (value, timestamp) = pg.query_f64(CURRENT_T1_QUERY).await;
+    if !timestamp.is_empty() && plausible_water_temp(value) {
+        (value, timestamp)
+    } else {
+        (0.0, String::new())
+    }
 }
 
 async fn get_current_dhw_flow(pg: &dyn PgAccess) -> (f64, String) {
@@ -1301,11 +1298,14 @@ fn update_multical_status(s: &mut DhwState, volume_ts: &str, t1_ts: &str, flow_t
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 struct StorageTemp(f64);
 
+fn plausible_water_temp(c: f64) -> bool {
+    (f64::from(f32::MIN_POSITIVE)..100.0).contains(&c)
+}
+
 impl StorageTemp {
     fn parse(reply: &str) -> Option<Self> {
         let c = reply.trim().parse::<f64>().ok()?;
-        // The eBUS EXP field is float32: decoded denormals are known bad readings.
-        (c >= f64::from(f32::MIN_POSITIVE) && c < 100.0).then_some(Self(c))
+        plausible_water_temp(c).then_some(Self(c))
     }
 }
 
@@ -1780,8 +1780,8 @@ async fn dhw_tracking_loop(
         );
         info!(
             "DHW init: persisted={remaining:.1}L, full={:.0}L, volume={volume:.1}, \
-             T1={t1:.1}, flow={dhw_flow:.1}, HwcS={hwc:?}, charge_status={charge_status:?}, multical_stale={}",
-            s.full_litres, s.multical_stale
+             T1={:?}, flow={dhw_flow:.1}, HwcS={hwc:?}, charge_status={charge_status:?}, multical_stale={}",
+            s.full_litres, (!t1_ts.is_empty()).then_some(t1), s.multical_stale
         );
     }
 
@@ -3369,13 +3369,7 @@ gap_dissolved = 2.0
                     123.4,
                     "2026-01-01T00:00:00Z",
                 )
-                .with_query_result(
-                    "SELECT dhw_t1, time FROM multical \
-                     WHERE time >= now() - interval '1 hour' \
-                     ORDER BY time DESC LIMIT 1",
-                    54.5,
-                    "2026-01-01T00:00:00Z",
-                )
+                .with_query_result(CURRENT_T1_QUERY, 54.5, "2026-01-01T00:00:00Z")
                 .with_query_result(
                     "SELECT dhw_flow, time FROM multical \
                      WHERE time >= now() - interval '5 minutes' \
@@ -3405,10 +3399,7 @@ gap_dissolved = 2.0
                      WHERE time >= now() - interval '1 hour' ORDER BY time DESC LIMIT 1 \
                  ) AS latest WHERE volume IS NOT NULL"
                     .to_string(),
-                "SELECT dhw_t1, time FROM multical \
-                 WHERE time >= now() - interval '1 hour' \
-                 ORDER BY time DESC LIMIT 1"
-                    .to_string(),
+                CURRENT_T1_QUERY.to_string(),
                 "SELECT dhw_flow, time FROM multical \
                  WHERE time >= now() - interval '5 minutes' \
                  ORDER BY time DESC LIMIT 1"
@@ -5103,10 +5094,8 @@ gap_dissolved = 2.0
         ]));
         let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
         let pg = Arc::new(FakePg::default().with_query_result(
-            "SELECT dhw_t1, time FROM multical \
-             WHERE time >= now() - interval '1 hour' \
-             ORDER BY time DESC LIMIT 1",
-            49.75,
+            CURRENT_T1_QUERY,
+            12.75,
             "2026-04-11T11:15:00Z",
         ));
         let state = test_app_state(pg);
@@ -5116,7 +5105,7 @@ gap_dissolved = 2.0
         assert_eq!(resp["ok"], serde_json::json!(true));
         assert_eq!(resp["charging"], serde_json::json!(true));
         assert_eq!(resp["sfmode"], serde_json::json!("load"));
-        assert_eq!(resp["t1_hot"], serde_json::json!(49.75));
+        assert_eq!(resp["t1_hot"], serde_json::json!(12.75));
         assert_eq!(resp["cylinder_temp"], serde_json::json!(47.25));
         assert_eq!(resp["return_temp"], serde_json::json!(38.5));
         assert_eq!(resp["target_temp"], serde_json::json!(52.0));
@@ -5147,7 +5136,7 @@ gap_dissolved = 2.0
                 "ok": true,
                 "charging": false,
                 "sfmode": "",
-                "t1_hot": 0.0,
+                "t1_hot": null,
                 "cylinder_temp": null,
                 "return_temp": 0.0,
                 "target_temp": 0.0,
@@ -5177,10 +5166,8 @@ gap_dissolved = 2.0
         ]));
         let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
         let pg = Arc::new(FakePg::default().with_query_result(
-            "SELECT dhw_t1, time FROM multical \
-             WHERE time >= now() - interval '1 hour' \
-             ORDER BY time DESC LIMIT 1",
-            49.75,
+            CURRENT_T1_QUERY,
+            12.75,
             "2026-04-11T11:15:00Z",
         ));
         let state = test_app_state(pg);
@@ -5190,7 +5177,7 @@ gap_dissolved = 2.0
         assert_eq!(resp["ok"], serde_json::json!(true));
         assert_eq!(resp["charging"], serde_json::json!(false));
         assert_eq!(resp["sfmode"], serde_json::json!("auto"));
-        assert_eq!(resp["t1_hot"], serde_json::json!(49.75));
+        assert_eq!(resp["t1_hot"], serde_json::json!(12.75));
         assert_eq!(resp["return_temp"], serde_json::json!(38.5));
         assert_eq!(resp["target_temp"], serde_json::json!(0.0));
         assert!(resp["cylinder_temp"].is_null());
@@ -6296,6 +6283,45 @@ gap_dissolved = 2.0
         .await
         .unwrap();
         assert_eq!(get_current_volume(&pg).await, (0.0, String::new()));
+        pg.rollback().await.unwrap();
+    }
+
+    // @lat: [[tests#Real PostgreSQL integration#Latest hot outlet temperature must be usable]]
+    #[tokio::test]
+    #[ignore]
+    async fn pg_latest_hot_outlet_temperature_must_be_usable() {
+        let mut client = real_pg_client().await;
+        let pg = client.transaction().await.unwrap();
+        pg.batch_execute(
+            "CREATE TEMP TABLE multical (time timestamptz, dhw_t1 real);
+             INSERT INTO multical VALUES (now() - interval '1 minute', 48), (now(), NULL)",
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_current_t1(&pg).await, (0.0, String::new()));
+        for value in [
+            0.0_f32,
+            -0.5,
+            100.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::from_bits(1),
+            12.75,
+        ] {
+            pg.execute(
+                "UPDATE pg_temp.multical SET dhw_t1 = $1 WHERE time = now()",
+                &[&value],
+            )
+            .await
+            .unwrap();
+            let (t1, ts) = get_current_t1(&pg).await;
+            if value == 12.75 {
+                assert_eq!(t1, 12.75);
+                assert!(!ts.is_empty());
+            } else {
+                assert_eq!((t1, ts), (0.0, String::new()));
+            }
+        }
         pg.rollback().await.unwrap();
     }
 

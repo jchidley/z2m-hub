@@ -270,11 +270,13 @@ It must return `null` for Multical-derived fields such as remaining litres and t
 
 The live DHW-status endpoint must merge ebusd mode/status reads with the latest PostgreSQL `dhw_t1` reading into one dashboard JSON snapshot.
 
-The happy-path contract should be proven without needing a live database by injecting a fake PostgreSQL seam that returns a non-zero `dhw_t1` value.
+The happy-path contract should be proven without needing a live database by injecting a fake PostgreSQL seam that returns a cool but valid `dhw_t1` value.
 
 ### DHW status falls back to safe defaults when upstream reads fail
 
-If ebusd commands or the PostgreSQL `dhw_t1` query fail or return malformed values, the live DHW-status endpoint must still return `{ "ok": true }` with defaulted dashboard fields rather than failing the whole request.
+If ebusd commands or the PostgreSQL `dhw_t1` query fail or return malformed values, the live DHW-status endpoint must still return `{ "ok": true }` rather than failing the whole request.
+
+Unavailable hot outlet and cylinder temperatures must be null, not zero.
 
 ### DHW boost returns ok true only for done
 
@@ -629,6 +631,12 @@ All write-path live-PG tests must run inside a transaction and roll it back befo
 Poll a temporary Multical table with a timestamped NULL as its newest row, then poll a valid register. Neither startup nor charge completion may infer a draw from the NULL or use an older row instead.
 
 Repeat with a measured zero: a later reading of 20 L must reduce each first recovered estimate by 20 L. A volume that cannot be converted to a number must return the same unavailable result as NULL.
+
+### Latest hot outlet temperature must be usable
+
+Read the newest row of a transaction-local Multical table with a PostgreSQL `real` hot outlet column.
+
+A NULL above an older valid temperature must have no measurement timestamp. Reject zero, negative, denormal, nonfinite and boiling temperatures; preserve a cool valid reading and its timestamp.
 
 ### Row decoding returns f64 and timestamp string
 
