@@ -80,7 +80,7 @@ Correlate those windows with database, host and ingestion logs. Failed attempts 
 
 453,166 of 572,553 adjacent DHW row pairs were 9–11 seconds apart; 53,012 of those repeated all eight payload fields.
 
-The local draw-write gate compares volume with the last charge-reset baseline, not the previous sample, so it can stay true after a draw stops. Verify the production writer and trigger before changing it; table rows identify neither.
+On November 28, 20 rows followed the return to zero flow (18:12:30–18:16:14 UTC); 11 repeated the preceding payload. The former gate compared volume with the charge-reset baseline every tick. The revised gate compares consecutive usable meter samples for writes while retaining the original baseline for litre calculations. Verify the next production draw and the idle period after it.
 
 ## Backlog
 

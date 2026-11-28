@@ -69,7 +69,7 @@ The model cools the effective top temperature over time without deleting litres 
 
 Configured capacity can be upgraded at startup from a recommended database value and the live estimate is written back after updates.
 
-`z2m-hub.toml` provides defaults and sane bounds. At startup, the service loads `recommended_full_litres` from the `dhw_capacity` table in PostgreSQL, takes the max of config and recommended values when the recommendation is sane, and writes the current estimate back to the `dhw` table when live DHW state changes require persistence. In practice that means charge completion, draw-volume advance, and draw end — not every 10-second polling tick.
+`z2m-hub.toml` provides defaults and sane bounds. At startup, the service loads `recommended_full_litres` from the `dhw_capacity` table in PostgreSQL, takes the max of config and recommended values when the recommendation is sane, and writes the current estimate back to the `dhw` table when live DHW state changes require persistence. Charge completion and draw end each request a write. Draw volume is still calculated from the charge-reset baseline, but a new write requires a register advance since the previous usable sample or a thermal cap that reduces remaining litres. An unchanged idle sample does not write, even when the tank is partially drawn. A failed write or a draw measured during deferred startup is checkpointed on the next usable tick.
 
 The runtime contract is one-way and defensive: a sane database recommendation may increase `full_litres`, but it must never decrease it. If the recommendation is absent, stale, or outside sane bounds, z2m-hub keeps the configured capacity.
 

@@ -470,6 +470,10 @@ If draw flow crosses the active threshold and the Multical volume has already ad
 
 While a draw is active, the helper must not run standby cooling even if the tick is not charging, so draw tracking does not get mixed with idle cooling logic.
 
+### Draw writes stop at a flat register
+
+Record each new meter step, a cap that reduces remaining litres at a flat meter, and the draw end. Repeated samples after the end do not write. Failed writes stay pending through unusable inputs and stop retrying once saved.
+
 ### Draw end clears drawing and requests a write
 
 When a draw was active on the previous tick but the current flow is below threshold, the live-tick helper must clear the drawing flag and request persistence of the updated state.

@@ -80,7 +80,8 @@ const PG_CREDENTIAL_NAME: &str = "pgpassword";
 #[async_trait]
 trait PgAccess: Send + Sync {
     async fn query_f64(&self, query: &str) -> (f64, String);
-    async fn write_dhw(&self, s: &DhwState);
+    /// True if the row was saved. A failed write is retried on a usable tick.
+    async fn write_dhw(&self, s: &DhwState) -> bool;
 }
 
 #[derive(Debug)]
@@ -123,13 +124,16 @@ impl PgAccess for ReconnectingPg {
         }
     }
 
-    async fn write_dhw(&self, s: &DhwState) {
+    async fn write_dhw(&self, s: &DhwState) -> bool {
         match self.connect().await {
             Ok(client) => write_dhw_to_pg(&client, s).await,
-            Err(e) => error!(
-                "PostgreSQL connect error at {}:{}: {e}",
-                self.config.host, self.config.port
-            ),
+            Err(e) => {
+                error!(
+                    "PostgreSQL connect error at {}:{}: {e}",
+                    self.config.host, self.config.port
+                );
+                false
+            }
         }
     }
 }
@@ -299,6 +303,10 @@ struct DhwState {
     remaining: f64,
     /// Volume register at last charge completion (for tracking usage)
     volume_at_reset: f64,
+    /// Previous usable meter sample, not the baseline used to calculate litres.
+    last_volume: f64,
+    /// A deferred startup draw or failed event write still needs a checkpoint.
+    pending_write: bool,
     /// Whether the Multical-backed inputs needed for litre reporting are stale
     multical_stale: bool,
     /// Latest observed Multical timestamp from the PostgreSQL polling helpers
@@ -406,6 +414,8 @@ async fn main() {
         full_litres: config.dhw.full_litres,
         remaining: 0.0,
         volume_at_reset: 0.0,
+        last_volume: 0.0,
+        pending_write: false,
         multical_stale: true,
         multical_timestamp: String::new(),
         volume_available: false,
@@ -1335,9 +1345,8 @@ fn dhw_write_row(s: &DhwState) -> DhwWriteRow {
     }
 }
 
-/// Write current DHW state to PostgreSQL. Fire-and-forget: logs errors but
-/// never propagates them — a flaky database must not stop the DHW automation loop.
-async fn write_dhw_to_pg<C>(pg: &C, s: &DhwState)
+/// Log failures without stopping the loop; the caller can retry the latest estimate.
+async fn write_dhw_to_pg<C>(pg: &C, s: &DhwState) -> bool
 where
     C: tokio_postgres::GenericClient + Sync,
 {
@@ -1360,8 +1369,11 @@ where
         )
         .await;
     match result {
-        Ok(_) => {}
-        Err(e) => error!("PostgreSQL write error: {e}"),
+        Ok(_) => true,
+        Err(e) => {
+            error!("PostgreSQL write error: {e}");
+            false
+        }
     }
 }
 
@@ -1597,12 +1609,14 @@ fn apply_live_dhw_tick(s: &mut DhwState, cfg: &DhwConfig, tick: LiveDhwTick) -> 
     if let ChargeObservation::Startup(first) = s.charge_observation {
         let anchor = first.unwrap_or(tick.volume_now).min(tick.volume_now);
         apply_startup_recovery(s, s.remaining, anchor, charging, tick.t1_now, hwc_now);
+        s.last_volume = tick.volume_now;
         if tick.volume_now > anchor {
             apply_draw_tracking(s, cfg, tick.volume_now, tick.t1_now, hwc_now);
+            s.pending_write = true;
         }
         return false;
     }
-    let mut should_write = false;
+    let mut should_write = s.pending_write;
     s.current_t1 = tick.t1_now;
 
     if charging && s.charge_observation != ChargeObservation::Charging {
@@ -1651,9 +1665,11 @@ fn apply_live_dhw_tick(s: &mut DhwState, cfg: &DhwConfig, tick: LiveDhwTick) -> 
     }
 
     if tick.volume_now > s.volume_at_reset {
+        let before = s.remaining;
         apply_draw_tracking(s, cfg, tick.volume_now, tick.t1_now, hwc_now);
-        should_write = true;
+        should_write |= tick.volume_now > s.last_volume || s.remaining < before;
     }
+    s.last_volume = tick.volume_now;
 
     if s.drawing && !is_drawing {
         s.drawing = false;
@@ -1670,6 +1686,17 @@ fn apply_live_dhw_tick(s: &mut DhwState, cfg: &DhwConfig, tick: LiveDhwTick) -> 
         ChargeObservation::Idle
     };
     should_write
+}
+
+async fn apply_and_persist_dhw_tick(
+    s: &mut DhwState,
+    cfg: &DhwConfig,
+    tick: LiveDhwTick,
+    pg: &dyn PgAccess,
+) {
+    if apply_live_dhw_tick(s, cfg, tick) {
+        s.pending_write = !pg.write_dhw(s).await;
+    }
 }
 
 async fn dhw_tracking_loop(
@@ -1786,9 +1813,7 @@ async fn dhw_tracking_loop(
         if s.multical_timestamp.is_empty() {
             s.multical_timestamp = fallback_multical_ts;
         }
-        if apply_live_dhw_tick(&mut s, cfg, tick) {
-            pg.write_dhw(&s).await;
-        }
+        apply_and_persist_dhw_tick(&mut s, cfg, tick, pg.as_ref()).await;
     }
 }
 
@@ -2054,6 +2079,8 @@ mod tests {
             full_litres: 177.0,
             remaining: 100.0,
             volume_at_reset: 0.0,
+            last_volume: 0.0,
+            pending_write: false,
             multical_stale: false,
             multical_timestamp: "2026-01-01T00:00:00Z".to_string(),
             volume_available: true,
@@ -2211,7 +2238,9 @@ mod tests {
                 .unwrap_or((0.0, String::new()))
         }
 
-        async fn write_dhw(&self, _s: &DhwState) {}
+        async fn write_dhw(&self, _s: &DhwState) -> bool {
+            true
+        }
     }
 
     fn test_app_state(pg: Arc<dyn PgAccess>) -> AppState {
@@ -3773,6 +3802,10 @@ gap_dissolved = 2.0
         );
         assert_eq!(s.remaining, 130.0);
         assert_eq!(s.volume_at_reset, 973.0);
+        assert!(
+            s.pending_write,
+            "checkpoint the deferred draw on the next usable tick"
+        );
     }
 
     // @lat: [[tests#DHW charge completion#Missing storage defers estimation]]
@@ -4341,6 +4374,108 @@ gap_dissolved = 2.0
         assert!(should_write);
         assert!(s.drawing);
         assert_eq!(s.effective_t1, 50.0);
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Draw writes stop at a flat register]]
+    #[test]
+    fn draw_write_stops_after_end_and_resumes_on_next_meter_step() {
+        let cfg = test_cfg();
+        let mut s = test_state();
+        s.remaining = s.full_litres;
+        s.charge_observation = ChargeObservation::Startup(None);
+        let idle = LiveDhwTick {
+            hwc_now: Some(StorageTemp(45.0)),
+            ..idle_without_storage(1000.0)
+        };
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+        let draw = LiveDhwTick {
+            volume_now: 1020.0,
+            dhw_flow: cfg.draw_flow_min + 5.0,
+            ..idle
+        };
+        assert!(apply_live_dhw_tick(&mut s, &cfg, draw));
+        assert_eq!(s.remaining, 157.0);
+        let end = LiveDhwTick {
+            dhw_flow: 0.0,
+            ..draw
+        };
+        assert!(apply_live_dhw_tick(&mut s, &cfg, end), "record draw end");
+        for _ in 0..3 {
+            assert!(!apply_live_dhw_tick(&mut s, &cfg, end), "no idle rewrite");
+        }
+        assert!(apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            LiveDhwTick {
+                volume_now: 1030.0,
+                ..end
+            }
+        ));
+        assert_eq!(s.remaining, 147.0);
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Draw writes stop at a flat register]]
+    #[test]
+    fn draw_write_skips_flat_meter_but_persists_new_thermal_cap() {
+        let cfg = test_cfg();
+        let mut s = test_state();
+        s.remaining = s.full_litres;
+        s.volume_at_reset = 1000.0;
+        let draw = LiveDhwTick {
+            volume_now: 1010.0,
+            dhw_flow: cfg.draw_flow_min + 5.0,
+            hwc_now: Some(StorageTemp(45.0)),
+            ..idle_without_storage(1010.0)
+        };
+        assert!(apply_live_dhw_tick(&mut s, &cfg, draw));
+        let cooler = LiveDhwTick {
+            t1_now: draw.t1_now - 1.0,
+            ..draw
+        };
+        assert!(
+            apply_live_dhw_tick(&mut s, &cfg, cooler),
+            "persist draw cap before next meter step"
+        );
+        assert_eq!(s.remaining, 20.0);
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, cooler), "unchanged cap");
+    }
+
+    // @lat: [[tests#DHW loop orchestration#Draw writes stop at a flat register]]
+    #[tokio::test]
+    async fn draw_write_failure_retries_only_when_inputs_recover() {
+        let cfg = test_cfg();
+        let mut s = test_state();
+        s.volume_at_reset = 1000.0;
+        let tick = LiveDhwTick {
+            hwc_now: Some(StorageTemp(45.0)),
+            ..idle_without_storage(1010.0)
+        };
+        apply_and_persist_dhw_tick(
+            &mut s,
+            &cfg,
+            tick,
+            &ReconnectingPg::new(unreachable_pg_config()),
+        )
+        .await;
+        assert!(s.pending_write);
+        let pg = FakePg::default();
+        apply_and_persist_dhw_tick(
+            &mut s,
+            &cfg,
+            LiveDhwTick {
+                hwc_now: None,
+                ..tick
+            },
+            &pg,
+        )
+        .await;
+        assert!(s.pending_write, "do not write an unknown estimate");
+        apply_and_persist_dhw_tick(&mut s, &cfg, tick, &pg).await;
+        assert!(
+            !s.pending_write,
+            "successful retry clears the write request"
+        );
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, tick));
     }
 
     // @lat: [[tests#DHW loop orchestration#Draw end clears drawing and requests a write]]
@@ -6076,8 +6211,8 @@ gap_dissolved = 2.0
         async fn query_f64(&self, query: &str) -> (f64, String) {
             query_pg_f64(self, query, &[]).await
         }
-        async fn write_dhw(&self, s: &DhwState) {
-            write_dhw_to_pg(self, s).await;
+        async fn write_dhw(&self, s: &DhwState) -> bool {
+            write_dhw_to_pg(self, s).await
         }
     }
 
