@@ -58,12 +58,6 @@ When a charge has achieved crossover, charge completion must restore `remaining`
 
 When crossover was not achieved, charge completion must delegate to the no-crossover gap model instead of forcing the tank to full.
 
-### Missing storage defers estimation
-
-A failed, missing or implausible storage read cannot classify a charge, reset litres, replace valid temperatures or request a write. A usable sample resumes estimation, without carrying crossover across a second observed charge.
-
-With a confirmed end at 1,000 L, an intermediate idle tick at 1,030 L and storage recovery at 1,050 L, the first estimate must subtract 50 L from either a full or partial refill. If volume was missing throughout the gap, no draw can be inferred.
-
 ## DHW draw tracking
 
 These specs cover the logic that subtracts drawn volume and then applies temperature-based safety caps during a draw.
@@ -372,7 +366,7 @@ For any in-range recommended value, the autoload result must be greater than or 
 
 ## DHW startup
 
-These specs cover the pure arithmetic that reconstructs Multical volume-register state on restart from persisted remaining litres.
+These specs cover the litre/register offset arithmetic at a known charge completion. Restart history regression cases are covered in the real PostgreSQL tests below.
 
 ### Volume at reset reconstructs from drawn volume
 
@@ -394,53 +388,31 @@ For fixed full_litres and remaining, a higher Multical register reading must alw
 
 For fixed full_litres and volume_now, higher remaining litres (less drawn) must produce a higher or equal volume_at_reset.
 
-### Startup recovery hydrates cached sensors and volume offset
-
-When startup reloads persisted litres plus live readings, it must repopulate the cached T1/Hwc values, effective top temperature, and reconstructed `volume_at_reset` in one step.
-
-Starting from 150 L persisted, a fresh register advancing by 20 L while storage is unavailable must yield 130 L on the first valid tick, even if T1 was missing on the first meter read.
-
-### Full-capacity calibration preserves absolute litres
-
-Write 147 L under the 177 L calibration, read it through the startup query, and recover with the 220 L config. Startup and flat idle ticks must not request a write or add litres.
-
-A 10 L draw leaves 137 L. A charge start, crossover in progress or unknown status does not award 220 L; a verified end after crossover does. A small gap without crossover cannot award the extra capacity, and the next draw subtracts from the credited estimate.
-
-### Restored litres respect the selected capacity
-
-With 201 L persisted, the first usable startup tick restores 177 L if the selected capacity is 177 L, or 201 L if it is 201 L, without requesting a write. A subsequent 20 L advance leaves 157 L or 181 L respectively.
-
-### Startup recovery while charging captures the charge start baseline
-
-If the service restarts during an active charge, startup recovery must seed `t1_at_charge_start`, record an active charge, and enter the `charging_below` state so crossover detection resumes correctly.
-
-### Unknown charge status defers startup recovery
-
-A failed eBUS status read at startup must leave the persisted litres and offset recovery pending even with fresh meter data and valid storage. A later known status with usable telemetry reconstructs the offset without requesting a write.
-
 ## DHW loop orchestration
 
 These specs cover the small pure orchestration helper that applies one live DHW polling tick to in-memory state.
 
-### Unknown charge status holds the estimate
+### Unknown charge status invalidates the estimate
 
-Transport failures, malformed responses, and a partial read with no valid positive must not complete a tracked charge, change model evidence, or request persistence.
-
-The hot-water endpoint reports unknown instead of returning cached derived fields; valid storage stays visible.
+Malformed or partial responses with no valid positive must invalidate a point without completing a tracked charge. The API reports unknown; valid storage stays visible.
 
 ### Either valid positive status establishes charging
 
 An explicit `load` or a structurally valid `Status01` with `hwc` starts charge tracking even if the other request fails or returns garbage.
 
-### Charge tracking recovers after an unknown status
+### Only a newly tracked crossover completion restores a point
 
-Recovery to active with a fresh meter keeps the existing tracked charge baseline and crossover.
+A newly tracked cycle with crossover and an observed end restores 220 L.
 
-A confirmed end with missing meter data remains pending, and fresh meter data alone cannot consume that end while status is unknown. A confirmed idle tick with usable inputs completes the tracked charge only once.
+After an unknown charge status, already-active charging and a subsequent idle tick cannot reuse pre-gap crossover. A partial charge or crossover without completion cannot restore a point.
 
-### Multical freshness is independent of charge status
+### Meter and temperature discontinuities invalidate the estimate
 
-An unknown charge status must not invent a charge end while Multical is stale. The endpoint reports both outage flags and still exposes valid storage and the latest Multical timestamp.
+Missing or aged samples, invalid temperatures, missing flow, backward or reset registers, and a source-time gap prevent resuming the old point after fresh samples return.
+
+### An invalidation survives a failed write
+
+A failed attempt to revoke persisted litres remains pending and is retried even if the sensors are still unavailable. Idle unknown ticks stop writing once that marker is saved.
 
 ### Charge start captures T1 baseline and resets crossover tracking
 
@@ -578,20 +550,6 @@ These specs cover the fail-safe query/read contract outside the live database in
 
 When the PostgreSQL transport has died after connect, `query_pg_f64` must return `(0.0, "")` rather than propagating an error or panicking. This preserves the safety-critical fallback contract used by the DHW model and dashboard handlers.
 
-### DHW polling helpers query the intended columns and windows
-
-The thin PostgreSQL polling helpers must select the intended `multical` columns and recency windows so DHW startup and live ticks read the correct sensor streams.
-
-### DHW polling helpers default to zero when PostgreSQL returns no row
-
-When PostgreSQL has no recent row for volume, T1, or flow, each polling helper must still return `0.0` via the shared query fallback contract.
-
-### Latest Multical timestamp falls back to the last historical row
-
-When the recent-window Multical helpers return no row, the stale/unknown path must still recover the latest historical Multical timestamp.
-
-This lets the UI say when telemetry last existed rather than only saying it is unavailable.
-
 ## eBUS interface
 
 These specs cover the small parsing rules z2m-hub applies to ebusd text responses before combining them with sensor data.
@@ -632,11 +590,19 @@ Set `Z2M_TEST_PG_URL` to the fixture connection URL (explicit host `127.0.0.1`);
 
 All write-path live-PG tests must run inside a transaction and roll it back before finishing. They exist to verify typing and timestamp behaviour against the real schema, not to leave marker rows in the production `dhw` hypertable.
 
-### Volume row validity during deferred recovery
+### NULL invalidation uses the existing hypertable
 
-Poll a temporary Multical table with a timestamped NULL as its newest row, then poll a valid register. Neither startup nor charge completion may infer a draw from the NULL or use an older row instead.
+Write a NULL marker after a numeric row in a transaction on the seeded TimescaleDB hypertable. The scheduler's latest-row ordering must select the marker, not the number.
 
-Repeat with a measured zero: a later reading of 20 L must reduce each first recovered estimate by 20 L. A volume that cannot be converted to a number must return the same unavailable result as NULL.
+### Newest meter row distinguishes missing volume from zero
+
+An older numeric register does not stand in for a newest NULL. A measured zero with valid temperature and flow remains valid; a failed register conversion makes the read unavailable.
+
+### Dated restart gap replays
+
+November 28 yields a 147–157 L range. June 19 yields unknown until a newly tracked charge completes after crossover.
+
+The November fixture tests missing history, measured advance, reset, reheat, cooling and NULL invalidation separately. The June fixture verifies the 100 L advance does not become a point and the new charge writes 220 L.
 
 ### Latest hot outlet temperature must be usable
 
