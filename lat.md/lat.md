@@ -9,6 +9,7 @@ This graph is the source of truth for current architecture, domain rules, and li
 - [[architecture]] explains the runtime shape and shared-state model.
 - [[automations]] captures motion-light behaviour and override rules.
 - [[dhw]] explains the remaining-hot-water model.
+- [[dhw-capacity]] records measured usable litres at a 40°C outlet cutoff and the limits of that calibration.
 - [[interfaces]] defines HTTP, WebSocket, eBUS, PostgreSQL, and heating proxy contracts.
 - [[infrastructure]] records hosts, config ownership, and deployment shape.
 - [[constraints]] captures hard boundaries that should guide code changes.

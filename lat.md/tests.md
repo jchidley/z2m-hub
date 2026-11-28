@@ -14,17 +14,17 @@ Keep headings in simple words, avoid inline code spans or syntax fragments in he
 
 These specs cover the gap-based completion model that runs when a DHW charge ends before crossover.
 
-### Dissolved thermocline resets to full
+### Dissolved thermocline credits the inferred refill
 
-A gap below the dissolved threshold must restore `remaining` to `full_litres` and mark the state as full because the thermocline has effectively disappeared.
+A dissolved gap credits up to the 177 L inflection estimate, bounded by the selected capacity, and keeps the state partial. It must not take litres away if the prior estimate was higher.
 
 ### Sharp thermocline preserves prior remaining
 
 A gap above the sharp threshold must keep the pre-charge remaining litres because the charge did not meaningfully homogenise the cylinder.
 
-### Intermediate gap interpolates between prior and full
+### Intermediate gap interpolates toward the inferred refill
 
-A gap between the two thresholds must interpolate smoothly from the prior remaining litres toward full rather than snapping to either extreme.
+A gap between the two thresholds must interpolate smoothly from the prior remaining litres toward the inferred refill rather than snapping to either extreme.
 
 ### Dissolved boundary stays on interpolation path
 
@@ -399,6 +399,12 @@ For fixed full_litres and volume_now, higher remaining litres (less drawn) must 
 When startup reloads persisted litres plus live readings, it must repopulate the cached T1/Hwc values, effective top temperature, and reconstructed `volume_at_reset` in one step.
 
 Starting from 150 L persisted, a fresh register advancing by 20 L while storage is unavailable must yield 130 L on the first valid tick, even if T1 was missing on the first meter read.
+
+### Full-capacity calibration preserves absolute litres
+
+Write 147 L under the 177 L calibration, read it through the startup query, and recover with the 220 L config. Startup and flat idle ticks must not request a write or add litres.
+
+A 10 L draw leaves 137 L. A charge start, crossover in progress or unknown status does not award 220 L; a verified end after crossover does. A small gap without crossover cannot award the extra capacity, and the next draw subtracts from the credited estimate.
 
 ### Restored litres respect the selected capacity
 

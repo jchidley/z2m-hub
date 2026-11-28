@@ -1,8 +1,8 @@
 # z2m-hub configuration
 
 [dhw]
-# Usable litres from a full charge at 45°C (measured inflection range 177–183L)
-full_litres = 177.0
+# Usable litres from a verified full charge near 45°C to a 40°C outlet cutoff
+full_litres = 220.0
 # T1 decay rate in standby (°C per hour), measured σ=0.02 over 20 observations
 t1_decay_rate = 0.25
 # Below this T1, capacity starts scaling down (water is lukewarm)

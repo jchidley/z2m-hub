@@ -217,7 +217,7 @@ impl HubConfig {
     fn default() -> Self {
         Self {
             dhw: DhwConfig {
-                full_litres: 177.0,
+                full_litres: 220.0,
                 t1_decay_rate: 0.25,
                 reduced_t1: 42.0,
                 hwc_crash_threshold: 5.0,
@@ -953,7 +953,6 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
   </div>
 
 <script>
-let TANK_MAX = 177; // updated from API on first poll
 const LIGHTS = ['landing', 'hall', 'top_landing'];
 
 async function updateHotWater() {
@@ -961,7 +960,6 @@ async function updateHotWater() {
     const r = await fetch('/api/hot-water');
     const d = await r.json();
     if (!d.ok) return;
-    if (d.full_litres) TANK_MAX = d.full_litres;
     const litresEl = document.getElementById('litres');
     const updatedEl = document.getElementById('hw-updated');
     const waterEl = document.getElementById('water');
@@ -989,7 +987,7 @@ async function updateHotWater() {
     }
 
     const litres = Math.round(d.remaining_litres);
-    const pct = Math.min(100, Math.max(0, (litres / TANK_MAX) * 100));
+    const pct = Math.min(100, Math.max(0, (litres / d.full_litres) * 100));
     litresEl.textContent = litres;
     waterEl.style.height = pct + '%';
     // Colour by effective temperature: hot (≥42) → warm (38–42) → cool (<38)
@@ -1410,30 +1408,30 @@ fn apply_standby_decay(s: &mut DhwState, cfg: &DhwConfig) {
 /// Uses the gap between T1 and HwcStorage to estimate thermocline state.
 fn apply_no_crossover_charge(s: &mut DhwState, cfg: &DhwConfig, t1_now: f64, hwc_now: f64) {
     let gap = t1_now - hwc_now;
-    let full = s.full_litres;
+    // The 40°C draw-down calibration is supported only for verified full charges.
+    // A gap alone can credit up to the older inflection estimate, never erase heat.
+    const INFLECTION_LITRES: f64 = 177.0;
+    let target = s.remaining.max(s.full_litres.min(INFLECTION_LITRES));
+    s.charge_state = DhwChargeState::Partial;
     info!("DHW no-crossover charge ended: T1={t1_now:.1}, HwcS={hwc_now:.1}, gap={gap:.1}");
 
     if gap < cfg.gap_dissolved {
-        // Thermocline dissolved — effectively full but at a lower temperature
-        s.remaining = full;
-        s.charge_state = DhwChargeState::Full;
+        s.remaining = target;
         info!(
-            "  Gap <{:.1}°C → thermocline dissolved, full at lower temp",
+            "  Gap <{:.1}°C → thermocline dissolved, remaining={target:.0}L",
             cfg.gap_dissolved
         );
     } else if gap > cfg.gap_sharp {
         // Sharp thermocline — remaining unchanged from before charge
-        s.charge_state = DhwChargeState::Partial;
         info!(
             "  Gap >{:.1}°C → sharp thermocline, remaining unchanged at {:.0}L",
             cfg.gap_sharp, s.remaining
         );
     } else {
-        // Intermediate: interpolate between unchanged and full
+        // Intermediate: credit part of the inferred refill.
         let frac = (cfg.gap_sharp - gap) / (cfg.gap_sharp - cfg.gap_dissolved);
-        let interpolated = s.remaining + frac * (full - s.remaining);
+        let interpolated = s.remaining + frac * (target - s.remaining);
         s.remaining = interpolated;
-        s.charge_state = DhwChargeState::Partial;
         info!("  Gap {gap:.1}°C → interpolated frac={frac:.2}, remaining={interpolated:.0}L");
     }
 }
@@ -1643,14 +1641,11 @@ fn apply_live_dhw_tick(s: &mut DhwState, cfg: &DhwConfig, tick: LiveDhwTick) -> 
         )
     {
         apply_charge_completion(s, cfg, tick.t1_now, hwc_now);
-        s.volume_at_reset = match s.charge_observation {
-            // Include measured draws since the end, even for a partial refill.
-            // The normal draw calculation below then applies volume and thermal caps.
-            ChargeObservation::EndPending(Some(end)) if tick.volume_now > end => {
-                reconstruct_volume_at_reset(s.full_litres, s.remaining, end)
-            }
+        let end_volume = match s.charge_observation {
+            ChargeObservation::EndPending(Some(end)) => end.min(tick.volume_now),
             _ => tick.volume_now,
         };
+        s.volume_at_reset = reconstruct_volume_at_reset(s.full_litres, s.remaining, end_volume);
         s.hwc_crash_detected = false;
         should_write = true;
     }
@@ -1699,6 +1694,9 @@ async fn apply_and_persist_dhw_tick(
     }
 }
 
+const LAST_REMAINING_QUERY: &str = "SELECT remaining_litres, time FROM dhw \
+    WHERE time >= now() - interval '24 hours' ORDER BY time DESC LIMIT 1";
+
 async fn dhw_tracking_loop(
     state: Arc<Mutex<DhwState>>,
     pg: Arc<dyn PgAccess>,
@@ -1742,13 +1740,7 @@ async fn dhw_tracking_loop(
 
     // Initialise remaining from database
     {
-        let (remaining, _) = pg
-            .query_f64(
-                "SELECT remaining_litres, time FROM dhw \
-                 WHERE time >= now() - interval '24 hours' \
-                 ORDER BY time DESC LIMIT 1",
-            )
-            .await;
+        let (remaining, _) = pg.query_f64(LAST_REMAINING_QUERY).await;
         let (volume, volume_ts) = get_current_volume(pg.as_ref()).await;
         let charge_status = read_charge_status().await;
         let (t1, t1_ts) = get_current_t1(pg.as_ref()).await;
@@ -2057,7 +2049,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    /// Build a DhwConfig with the production defaults (matching HubConfig::default)
+    /// Historical 177 L calibration for existing model fixtures.
     fn test_cfg() -> DhwConfig {
         DhwConfig {
             full_litres: 177.0,
@@ -2528,9 +2520,9 @@ mod tests {
 
     // ── apply_no_crossover_charge tests ─────────────────────────────────
 
-    // @lat: [[tests#DHW no crossover#Dissolved thermocline resets to full]]
+    // @lat: [[tests#DHW no crossover#Dissolved thermocline credits the inferred refill]]
     #[test]
-    fn no_crossover_dissolved_thermocline_sets_full() {
+    fn no_crossover_dissolved_thermocline_credits_inferred_refill() {
         let cfg = test_cfg();
         let mut s = test_state();
         s.remaining = 80.0;
@@ -2539,7 +2531,7 @@ mod tests {
         apply_no_crossover_charge(&mut s, &cfg, 45.0, 44.0);
 
         assert_eq!(s.remaining, 177.0);
-        assert_eq!(s.charge_state, DhwChargeState::Full);
+        assert_eq!(s.charge_state, DhwChargeState::Partial);
     }
 
     // @lat: [[tests#DHW no crossover#Sharp thermocline preserves prior remaining]]
@@ -2556,7 +2548,7 @@ mod tests {
         assert_eq!(s.charge_state, DhwChargeState::Partial);
     }
 
-    // @lat: [[tests#DHW no crossover#Intermediate gap interpolates between prior and full]]
+    // @lat: [[tests#DHW no crossover#Intermediate gap interpolates toward the inferred refill]]
     #[test]
     fn no_crossover_intermediate_interpolates() {
         let cfg = test_cfg();
@@ -2607,7 +2599,7 @@ mod tests {
 
     // @lat: [[tests#DHW no crossover#Dissolved gap can recover from zero remaining]]
     #[test]
-    fn no_crossover_zero_remaining_dissolved_resets_to_full() {
+    fn no_crossover_zero_remaining_recovers_inferred_refill() {
         let cfg = test_cfg();
         let mut s = test_state();
         s.remaining = 0.0;
@@ -2616,7 +2608,7 @@ mod tests {
         apply_no_crossover_charge(&mut s, &cfg, 44.0, 43.0);
 
         assert_eq!(s.remaining, 177.0);
-        assert_eq!(s.charge_state, DhwChargeState::Full);
+        assert_eq!(s.charge_state, DhwChargeState::Partial);
     }
 
     // ── apply_charge_completion tests ───────────────────────────────────
@@ -2955,7 +2947,7 @@ mod tests {
 
         let cfg = HubConfig::load(&missing);
 
-        assert_eq!(cfg.dhw.full_litres, 177.0);
+        assert_eq!(cfg.dhw.full_litres, 220.0);
         assert_eq!(cfg.dhw.t1_decay_rate, 0.25);
         assert_eq!(cfg.dhw.full_litres_min, 160.0);
         assert_eq!(cfg.dhw.full_litres_max, 220.0);
@@ -2996,7 +2988,7 @@ gap_dissolved = 2.0
         let cfg = HubConfig::load(&path);
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(cfg.dhw.full_litres, 177.0);
+        assert_eq!(cfg.dhw.full_litres, 220.0);
         assert_eq!(cfg.dhw.gap_dissolved, 1.5);
         assert_eq!(cfg.dhw.full_litres_min, 160.0);
         assert_eq!(cfg.dhw.full_litres_max, 220.0);
@@ -3566,6 +3558,118 @@ gap_dissolved = 2.0
         }
     }
 
+    // @lat: [[tests#DHW startup#Full-capacity calibration preserves absolute litres]]
+    #[test]
+    fn calibration_restart_preserves_147_litres_until_verified_full_charge() {
+        let mut old = test_state();
+        old.full_litres = 177.0;
+        old.remaining = 147.0;
+        check_220_litre_recovery(dhw_write_row(&old).remaining_litres);
+    }
+
+    fn check_220_litre_recovery(saved_litres: f64) {
+        let cfg = HubConfig::parse(include_str!("../z2m-hub.toml"))
+            .unwrap()
+            .dhw;
+        assert_eq!(cfg.full_litres, 220.0);
+        let mut s = test_state();
+        s.full_litres = cfg.full_litres;
+        s.remaining = saved_litres;
+        s.charge_observation = ChargeObservation::Startup(None);
+        s.charge_state = DhwChargeState::Standby;
+        let idle = LiveDhwTick {
+            t1_now: 45.0,
+            hwc_now: Some(StorageTemp(41.0)),
+            ..idle_without_storage(1000.0)
+        };
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+        assert_eq!(
+            (s.remaining, s.full_litres, s.volume_at_reset),
+            (147.0, 220.0, 927.0)
+        );
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+        let mut drawn = s.clone();
+        assert!(apply_live_dhw_tick(
+            &mut drawn,
+            &cfg,
+            LiveDhwTick {
+                volume_now: 1010.0,
+                ..idle
+            }
+        ));
+        assert_eq!(drawn.remaining, 137.0);
+
+        let active = LiveDhwTick {
+            charge_status: ChargeStatus::Active,
+            ..idle
+        };
+        apply_live_dhw_tick(&mut s, &cfg, active);
+        apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            LiveDhwTick {
+                hwc_now: Some(StorageTemp(45.0)),
+                ..active
+            },
+        );
+        assert!(s.crossover_achieved);
+        assert_eq!(s.remaining, 147.0);
+        assert!(!apply_live_dhw_tick(
+            &mut s,
+            &cfg,
+            LiveDhwTick {
+                charge_status: ChargeStatus::Unknown,
+                ..idle
+            }
+        ));
+        assert_eq!(s.remaining, 147.0);
+        assert!(apply_live_dhw_tick(&mut s, &cfg, idle));
+        assert_eq!(s.remaining, 220.0);
+        assert_eq!(s.charge_state, DhwChargeState::Full);
+        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
+    }
+
+    // @lat: [[tests#DHW startup#Full-capacity calibration preserves absolute litres]]
+    #[test]
+    fn calibration_unverified_charge_cannot_award_the_extra_litres() {
+        for prior in [147.0_f64, 196.0] {
+            for gap in [1.0, 1.5] {
+                let mut s = test_state();
+                let cfg = test_cfg();
+                s.full_litres = 220.0;
+                s.remaining = prior;
+                s.charge_observation = ChargeObservation::Startup(None);
+                let idle = LiveDhwTick {
+                    t1_now: 45.0,
+                    hwc_now: Some(StorageTemp(45.0 - gap)),
+                    ..idle_without_storage(1000.0)
+                };
+                apply_live_dhw_tick(&mut s, &cfg, idle);
+                apply_live_dhw_tick(
+                    &mut s,
+                    &cfg,
+                    LiveDhwTick {
+                        charge_status: ChargeStatus::Active,
+                        ..idle
+                    },
+                );
+                assert!(!s.crossover_achieved);
+                assert!(apply_live_dhw_tick(&mut s, &cfg, idle));
+                assert_eq!(s.remaining, prior.max(177.0));
+                assert_eq!(s.charge_state, DhwChargeState::Partial);
+                apply_live_dhw_tick(
+                    &mut s,
+                    &cfg,
+                    LiveDhwTick {
+                        volume_now: 1010.0,
+                        ..idle
+                    },
+                );
+                assert_eq!(s.remaining, prior.max(177.0) - 10.0);
+            }
+        }
+    }
+
     // @lat: [[tests#DHW startup#Startup recovery while charging captures the charge start baseline]]
     #[test]
     fn startup_recovery_while_charging_captures_the_charge_start_baseline() {
@@ -3655,7 +3759,7 @@ gap_dissolved = 2.0
             ));
             assert!(!s.storage_unavailable);
             assert_eq!(s.hwc_at_charge_end, 8.5);
-            assert_eq!(s.volume_at_reset, 910.0);
+            assert_eq!(s.volume_at_reset, if crossover { 910.0 } else { 833.0 });
             assert_eq!(s.remaining, if crossover { s.full_litres } else { 100.0 });
         }
     }
@@ -6427,6 +6531,22 @@ gap_dissolved = 2.0
         assert_eq!(bottom_zone_hot, s.current_hwc > 30.0);
 
         tx.rollback().await.expect("rollback transaction");
+    }
+
+    // @lat: [[tests#DHW startup#Full-capacity calibration preserves absolute litres]]
+    #[tokio::test]
+    #[ignore]
+    async fn pg_calibration_restores_saved_absolute_litres() {
+        let mut pg = real_pg_client().await;
+        let tx = pg.transaction().await.unwrap();
+        let mut old = test_state();
+        old.full_litres = 177.0;
+        old.remaining = 147.0;
+        assert!(write_dhw_to_pg(&tx, &old).await);
+        let (litres, ts) = tx.query_f64(LAST_REMAINING_QUERY).await;
+        assert!(!ts.is_empty());
+        check_220_litre_recovery(litres);
+        tx.rollback().await.unwrap();
     }
 
     // @lat: [[tests#Real PostgreSQL integration#Consecutive writes produce distinct rows]]
