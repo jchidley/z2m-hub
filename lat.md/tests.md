@@ -398,6 +398,10 @@ When startup reloads persisted litres plus live readings, it must repopulate the
 
 Starting from 150 L persisted, a fresh register advancing by 20 L while storage is unavailable must yield 130 L on the first valid tick, even if T1 was missing on the first meter read.
 
+### Restored litres respect the selected capacity
+
+With 201 L persisted, the first usable startup tick restores 177 L if the selected capacity is 177 L, or 201 L if it is 201 L, without requesting a write. A subsequent 20 L advance leaves 157 L or 181 L respectively.
+
 ### Startup recovery while charging captures the charge start baseline
 
 If the service restarts during an active charge, startup recovery must seed `t1_at_charge_start`, record an active charge, and enter the `charging_below` state so crossover detection resumes correctly.

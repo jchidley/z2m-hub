@@ -1530,8 +1530,16 @@ fn apply_startup_recovery(
     t1_now: f64,
     hwc_now: f64,
 ) {
-    s.remaining = remaining;
-    s.volume_at_reset = reconstruct_volume_at_reset(s.full_litres, remaining, volume_now);
+    s.remaining = if remaining > s.full_litres {
+        warn!(
+            "DHW recovery: capping persisted {remaining:.1}L at {:.1}L",
+            s.full_litres
+        );
+        s.full_litres
+    } else {
+        remaining
+    };
+    s.volume_at_reset = reconstruct_volume_at_reset(s.full_litres, s.remaining, volume_now);
     s.charge_observation = if charging {
         ChargeObservation::Charging
     } else {
@@ -1744,7 +1752,7 @@ async fn dhw_tracking_loop(
             },
         );
         info!(
-            "DHW init: remaining={remaining:.1}L, full={:.0}L, volume={volume:.1}, \
+            "DHW init: persisted={remaining:.1}L, full={:.0}L, volume={volume:.1}, \
              T1={t1:.1}, flow={dhw_flow:.1}, HwcS={hwc:?}, charge_status={charge_status:?}, multical_stale={}",
             s.full_litres, s.multical_stale
         );
@@ -3506,6 +3514,36 @@ gap_dissolved = 2.0
         assert_eq!(s.effective_t1, 49.5);
         assert_eq!(s.t1_at_charge_end, 49.5);
         assert_eq!(s.charge_state, DhwChargeState::Standby);
+    }
+
+    // @lat: [[tests#DHW startup#Restored litres respect the selected capacity]]
+    #[test]
+    fn startup_recovery_caps_persisted_litres_at_selected_capacity() {
+        for (capacity, expected) in [(177.0, 177.0), (201.0, 201.0)] {
+            let mut s = test_state();
+            s.full_litres = capacity;
+            s.remaining = 201.0;
+            s.charge_observation = ChargeObservation::Startup(None);
+            let tick = LiveDhwTick {
+                hwc_now: Some(StorageTemp(45.0)),
+                ..idle_without_storage(1000.0)
+            };
+
+            assert!(!apply_live_dhw_tick(&mut s, &test_cfg(), tick));
+            assert_eq!(s.remaining, expected);
+            assert_eq!(s.full_litres, capacity);
+            assert_eq!(s.volume_at_reset, 1000.0);
+
+            apply_live_dhw_tick(
+                &mut s,
+                &test_cfg(),
+                LiveDhwTick {
+                    volume_now: 1020.0,
+                    ..tick
+                },
+            );
+            assert_eq!(s.remaining, expected - 20.0);
+        }
     }
 
     // @lat: [[tests#DHW startup#Startup recovery while charging captures the charge start baseline]]
