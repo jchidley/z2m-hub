@@ -4,6 +4,8 @@ This file records durable test specifications for the highest-value DHW and moti
 
 Each leaf section lists its compiled Rust test names on a `Tests:` line, in backticks separated by commas. Find names with `cargo test --locked -- --list`. The default suite checks that each name exists, including ignored database tests; this does not prove every assertion in the specification.
 
+The regular suite must not contact household actuators. eBUS and heating HTTP fixtures bind ephemeral loopback ports and pass those endpoints to the code under test. Connection-refusal tests reserve a loopback port without listening; they never assume a service port is free.
+
 ## DHW no crossover
 
 These specs cover the gap-based completion model that runs when a DHW charge ends before crossover.

@@ -309,6 +309,8 @@ struct DhwState {
 
 #[derive(Clone)]
 struct AppState {
+    ebusd_addr: String,
+    heating_url: String,
     http_client: reqwest::Client,
     pg: Arc<dyn PgAccess>,
     cmd_tx: broadcast::Sender<Z2mMessage>,
@@ -391,7 +393,11 @@ async fn main() {
         charge_state: DhwChargeState::Standby,
     }));
 
+    const EBUSD_ADDR: &str = "localhost:8888";
+    const HEATING_MVP_URL: &str = "http://127.0.0.1:3031";
     let app_state = AppState {
+        ebusd_addr: EBUSD_ADDR.into(),
+        heating_url: HEATING_MVP_URL.into(),
         http_client: reqwest::Client::new(),
         pg: pg.clone(),
         cmd_tx: cmd_tx.clone(),
@@ -435,7 +441,7 @@ async fn main() {
         _ = z2m_connection_loop(Z2M_WS_URL, automation_state, cmd_tx, z2m_state) => {
             error!("Z2M connection loop exited unexpectedly");
         }
-        _ = dhw_tracking_loop(dhw_state_loop, dhw_pg, config.clone()) => {
+        _ = dhw_tracking_loop(dhw_state_loop, dhw_pg, config.clone(), EBUSD_ADDR) => {
             error!("DHW tracking loop exited unexpectedly");
         }
         result = async {
@@ -608,12 +614,9 @@ async fn api_lights_state(State(state): State<AppState>) -> Json<serde_json::Val
     Json(serde_json::json!({"ok": true, "lights": lights}))
 }
 
-const EBUSD_HOST: &str = "localhost";
-const EBUSD_PORT: u16 = 8888;
-
-async fn ebusd_command(cmd: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+async fn ebusd_command(addr: &str, cmd: &str) -> std::io::Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect((EBUSD_HOST, EBUSD_PORT)).await?;
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
     stream.write_all(format!("{cmd}\n").as_bytes()).await?;
     stream.shutdown().await?;
     let mut buf = String::new();
@@ -657,8 +660,8 @@ fn circuit_temps(status: &str) -> (Option<StorageTemp>, Option<StorageTemp>) {
     }
 }
 
-async fn api_dhw_boost(State(_state): State<AppState>) -> Json<serde_json::Value> {
-    match ebusd_command("write -c 700 HwcSFMode load").await {
+async fn api_dhw_boost(State(state): State<AppState>) -> Json<serde_json::Value> {
+    match ebusd_command(&state.ebusd_addr, "write -c 700 HwcSFMode load").await {
         Ok(resp) if resp == "done" => {
             info!("HTTP: DHW boost (HwcSFMode=load) requested");
             Json(serde_json::json!({"ok": true}))
@@ -675,16 +678,16 @@ async fn api_dhw_boost(State(_state): State<AppState>) -> Json<serde_json::Value
 }
 
 async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let sfmode = ebusd_command("read -f -c 700 HwcSFMode")
+    let sfmode = ebusd_command(&state.ebusd_addr, "read -f -c 700 HwcSFMode")
         .await
         .unwrap_or_default();
-    let status = ebusd_command("read -f -c hmu Status01")
+    let status = ebusd_command(&state.ebusd_addr, "read -f -c hmu Status01")
         .await
         .unwrap_or_default();
     let dhw_circuit_active = classify_charge_status(Some(&status)) == ChargeStatus::Active;
     let charging = sfmode == "load" || dhw_circuit_active;
     let (flow_temp, return_temp) = circuit_temps(&status);
-    let target_temp: f64 = ebusd_command("read -f -c 700 HwcTempDesired")
+    let target_temp: f64 = ebusd_command(&state.ebusd_addr, "read -f -c 700 HwcTempDesired")
         .await
         .unwrap_or_default()
         .parse()
@@ -692,7 +695,7 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
 
     let (t1, t1_ts) = get_current_t1(state.pg.as_ref()).await;
 
-    let cylinder_temp = get_hwc_storage_temp().await;
+    let cylinder_temp = get_hwc_storage_temp(&state.ebusd_addr).await;
 
     Json(serde_json::json!({
         "ok": true,
@@ -1144,8 +1147,6 @@ setInterval(updateHeating, 15000);
 </body>
 </html>"#;
 
-const HEATING_MVP_URL: &str = "http://127.0.0.1:3031";
-
 fn heating_proxy_json(
     result: Result<serde_json::Value, String>,
     include_ok_false: bool,
@@ -1165,7 +1166,7 @@ fn heating_proxy_json(
 async fn api_heating_status(State(state): State<AppState>) -> Json<serde_json::Value> {
     let result = match state
         .http_client
-        .get(format!("{HEATING_MVP_URL}/status"))
+        .get(format!("{}/status", state.heating_url))
         .send()
         .await
     {
@@ -1200,7 +1201,7 @@ async fn api_heating_action(
     State(state): State<AppState>,
     axum::extract::Path(action): axum::extract::Path<HeatingAction>,
 ) -> Json<serde_json::Value> {
-    let url = format!("{HEATING_MVP_URL}{}", action.upstream_path());
+    let url = format!("{}{}", state.heating_url, action.upstream_path());
     relay_heating_request(
         state
             .http_client
@@ -1217,7 +1218,7 @@ async fn api_heating_feedback(
     relay_heating_request(
         state
             .http_client
-            .post(format!("{HEATING_MVP_URL}/trial/feedback"))
+            .post(format!("{}/trial/feedback", state.heating_url))
             .timeout(Duration::from_secs(20))
             .json(&body),
     )
@@ -1268,12 +1269,18 @@ impl StorageTemp {
     }
 }
 
-async fn get_hwc_storage_temp() -> Option<StorageTemp> {
-    StorageTemp::parse(&ebusd_command("read -f -c 700 HwcStorageTemp").await.ok()?)
+async fn get_hwc_storage_temp(ebusd_addr: &str) -> Option<StorageTemp> {
+    StorageTemp::parse(
+        &ebusd_command(ebusd_addr, "read -f -c 700 HwcStorageTemp")
+            .await
+            .ok()?,
+    )
 }
 
-async fn read_charge_status() -> ChargeStatus {
-    let status = ebusd_command("read -f -c hmu Status01").await.ok();
+async fn read_charge_status(ebusd_addr: &str) -> ChargeStatus {
+    let status = ebusd_command(ebusd_addr, "read -f -c hmu Status01")
+        .await
+        .ok();
     classify_charge_status(status.as_deref())
 }
 
@@ -1640,6 +1647,7 @@ async fn dhw_tracking_loop(
     state: Arc<Mutex<DhwState>>,
     pg: Arc<ReconnectingPg>,
     config: Arc<HubConfig>,
+    ebusd_addr: &str,
 ) {
     let cfg = &config.dhw;
 
@@ -1692,8 +1700,8 @@ async fn dhw_tracking_loop(
                 let client = pg.connect().await?;
                 dhw_gap::poll_window(&client).await
             }),
-            tokio::time::timeout(IO_TIMEOUT, read_charge_status()),
-            tokio::time::timeout(IO_TIMEOUT, get_hwc_storage_temp()),
+            tokio::time::timeout(IO_TIMEOUT, read_charge_status(ebusd_addr)),
+            tokio::time::timeout(IO_TIMEOUT, get_hwc_storage_temp(ebusd_addr)),
         );
         let window = sample.ok().and_then(|result| match result {
             Ok(rows) => Some(rows),
@@ -2234,7 +2242,9 @@ mod tests {
     fn test_app_state(pg: Arc<dyn PgAccess>) -> AppState {
         let (cmd_tx, _) = broadcast::channel(8);
         AppState {
-            http_client: reqwest::Client::new(),
+            ebusd_addr: "127.0.0.1:0".into(),
+            heating_url: "http://127.0.0.1:0".into(),
+            http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             pg,
             cmd_tx,
             z2m_state: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -2259,19 +2269,25 @@ mod tests {
         }
     }
 
-    fn heating_test_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+    fn refusing_socket() -> tokio::net::TcpSocket {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        socket
     }
 
-    fn dhw_http_test_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+    async fn serve_heating_fixture(app: axum::Router) -> (AppState, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = AppState {
+            heating_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..test_app_state(dead_test_pg())
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (state, server)
     }
 
     async fn spawn_heating_test_server(
         requests: Arc<std::sync::Mutex<Vec<(String, Option<serde_json::Value>)>>>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> (AppState, tokio::task::JoinHandle<()>) {
         let app = axum::Router::new()
             .route(
                 "/status",
@@ -2339,19 +2355,12 @@ mod tests {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 3031))
-            .await
-            .expect("bind heating test server");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("run heating test server");
-        })
+        serve_heating_fixture(app).await
     }
 
     async fn spawn_heating_invalid_json_server(
         requests: Arc<std::sync::Mutex<Vec<(String, Option<serde_json::Value>)>>>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> (AppState, tokio::task::JoinHandle<()>) {
         use axum::{
             body::Body,
             http::{Response, StatusCode},
@@ -2416,26 +2425,20 @@ mod tests {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 3031))
-            .await
-            .expect("bind heating invalid json test server");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("run heating invalid json test server");
-        })
+        serve_heating_fixture(app).await
     }
 
     async fn spawn_ebusd_test_server(
         responses: Arc<std::collections::HashMap<String, impl AsRef<[u8]> + Send + Sync + 'static>>,
         commands: Arc<std::sync::Mutex<Vec<String>>>,
-    ) -> tokio::task::JoinHandle<()> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 8888))
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ebusd test server");
+        let addr = listener.local_addr().unwrap().to_string();
         let expected_connections = responses.len();
 
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
             for _ in 0..expected_connections {
@@ -2456,7 +2459,8 @@ mod tests {
                     .await
                     .expect("write ebusd response");
             }
-        })
+        });
+        (addr, server)
     }
 
     async fn spawn_ebusd_observing_server(
@@ -2465,9 +2469,10 @@ mod tests {
         tokio::task::JoinHandle<Vec<u8>>,
         tokio::task::JoinHandle<()>,
     ) {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 8888))
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind observing ebusd test server");
+        let addr = listener.local_addr().unwrap().to_string();
 
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2489,7 +2494,7 @@ mod tests {
         });
 
         let client = tokio::spawn(async move {
-            let reply = ebusd_command("read -f -c 700 HwcStorageTemp")
+            let reply = ebusd_command(&addr, "read -f -c 700 HwcStorageTemp")
                 .await
                 .expect("ebusd_command reply");
             assert_eq!(reply, "done");
@@ -2783,7 +2788,6 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn ebusd_command_sends_one_newline_terminated_request_and_trims_the_reply() {
-        let _guard = dhw_http_test_lock().lock().await;
         let (server, client) = spawn_ebusd_observing_server("  done\n").await;
 
         client.await.expect("ebusd observing client task");
@@ -2794,7 +2798,6 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn ebusd_command_closes_the_write_side_before_waiting_for_the_reply() {
-        let _guard = dhw_http_test_lock().lock().await;
         let (server, client) = spawn_ebusd_observing_server("done").await;
 
         tokio::time::timeout(std::time::Duration::from_secs(1), client)
@@ -2811,15 +2814,14 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn storage_helper_rejects_unusable_readings() {
-        let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([(
             "read -f -c 700 HwcStorageTemp".to_string(),
             "47.25".to_string(),
         )]));
-        let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands.clone()).await;
 
-        let temp = get_hwc_storage_temp().await;
+        let temp = get_hwc_storage_temp(&ebusd_addr).await;
 
         ebusd.await.expect("ebusd task");
         assert_eq!(temp, Some(StorageTemp(47.25)));
@@ -2833,9 +2835,9 @@ gap_dissolved = 2.0
             "read -f -c 700 HwcStorageTemp".to_string(),
             "not-a-number".to_string(),
         )]));
-        let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands.clone()).await;
 
-        let temp = get_hwc_storage_temp().await;
+        let temp = get_hwc_storage_temp(&ebusd_addr).await;
 
         ebusd.await.expect("ebusd task");
         assert_eq!(temp, None);
@@ -2847,15 +2849,14 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn charging_helper_reads_physical_pump_mode() {
-        let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([(
             "read -f -c hmu Status01".to_string(),
             "50.0;37.5;8.0;55.0;49.0;hwc".to_string(),
         )]));
-        let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands.clone()).await;
 
-        assert_eq!(read_charge_status().await, ChargeStatus::Active);
+        assert_eq!(read_charge_status(&ebusd_addr).await, ChargeStatus::Active);
 
         ebusd.await.expect("ebusd task");
         assert_eq!(
@@ -2868,9 +2869,9 @@ gap_dissolved = 2.0
             "read -f -c hmu Status01".to_string(),
             "50.0;37.5;8.0;55.0;49.0;off".to_string(),
         )]));
-        let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands.clone()).await;
 
-        assert_eq!(read_charge_status().await, ChargeStatus::Idle);
+        assert_eq!(read_charge_status(&ebusd_addr).await, ChargeStatus::Idle);
 
         ebusd.await.expect("ebusd task");
         assert_eq!(
@@ -3287,10 +3288,8 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn heating_status_calls_upstream_status_with_get() {
-        let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = spawn_heating_test_server(requests.clone()).await;
-        let state = test_app_state(dead_test_pg());
+        let (state, server) = spawn_heating_test_server(requests.clone()).await;
 
         let Json(resp) = api_heating_status(State(state)).await;
 
@@ -3306,10 +3305,8 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn heating_status_invalid_json_keeps_status_error_shape() {
-        let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = spawn_heating_invalid_json_server(requests.clone()).await;
-        let state = test_app_state(dead_test_pg());
+        let (state, server) = spawn_heating_invalid_json_server(requests.clone()).await;
 
         let Json(resp) = api_heating_status(State(state)).await;
 
@@ -3332,8 +3329,11 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn heating_status_transport_failures_omit_ok_false() {
-        let _guard = heating_test_lock().lock().await;
-        let state = test_app_state(dead_test_pg());
+        let socket = refusing_socket();
+        let state = AppState {
+            heating_url: format!("http://{}", socket.local_addr().unwrap()),
+            ..test_app_state(dead_test_pg())
+        };
 
         let Json(resp) = api_heating_status(State(state)).await;
 
@@ -3349,10 +3349,8 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn heating_actions_call_only_trial_endpoints() {
-        let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = spawn_heating_test_server(requests.clone()).await;
-        let state = test_app_state(dead_test_pg());
+        let (state, server) = spawn_heating_test_server(requests.clone()).await;
 
         for (action, expected) in [
             (
@@ -3389,13 +3387,11 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn comfort_feedback_only_forwards_the_timestamped_observation() {
-        let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = spawn_heating_test_server(requests.clone()).await;
+        let (state, server) = spawn_heating_test_server(requests.clone()).await;
         let body = serde_json::json!({"observation_id":"comfort-1","observed_at":"2026-11-29T08:00:00Z",
                 "person":"Carol","room":"kitchen","sensation":"too_hot"});
-        let Json(reply) =
-            api_heating_feedback(State(test_app_state(dead_test_pg())), Json(body.clone())).await;
+        let Json(reply) = api_heating_feedback(State(state), Json(body.clone())).await;
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["observation_id"], body["observation_id"]);
         assert_eq!(reply["room"], body["room"]);
@@ -3409,10 +3405,8 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn heating_handback_invalid_json_is_not_success() {
-        let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = spawn_heating_invalid_json_server(requests.clone()).await;
-        let state = test_app_state(dead_test_pg());
+        let (state, server) = spawn_heating_invalid_json_server(requests.clone()).await;
         let Json(reply) =
             api_heating_action(State(state), axum::extract::Path(HeatingAction::Handback)).await;
         assert_eq!(reply["ok"], false);
@@ -3713,14 +3707,16 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn dhw_boost_returns_ok_true_only_for_done() {
-        let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([(
             "write -c 700 HwcSFMode load".to_string(),
             "done".to_string(),
         )]));
-        let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
-        let state = test_app_state(dead_test_pg());
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands.clone()).await;
+        let state = AppState {
+            ebusd_addr,
+            ..test_app_state(dead_test_pg())
+        };
 
         let Json(resp) = api_dhw_boost(State(state)).await;
 
@@ -3730,19 +3726,21 @@ gap_dissolved = 2.0
             &["write -c 700 HwcSFMode load".to_string()]
         );
 
-        let _ = ebusd.await;
+        ebusd.await.unwrap();
     }
 
     #[tokio::test]
     async fn dhw_boost_unexpected_replies_include_ok_false_and_reply_text() {
-        let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([(
             "write -c 700 HwcSFMode load".to_string(),
             "busy".to_string(),
         )]));
-        let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
-        let state = test_app_state(dead_test_pg());
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands.clone()).await;
+        let state = AppState {
+            ebusd_addr,
+            ..test_app_state(dead_test_pg())
+        };
 
         let Json(resp) = api_dhw_boost(State(state)).await;
 
@@ -3752,13 +3750,16 @@ gap_dissolved = 2.0
             &["write -c 700 HwcSFMode load".to_string()]
         );
 
-        let _ = ebusd.await;
+        ebusd.await.unwrap();
     }
 
     #[tokio::test]
     async fn dhw_boost_transport_failures_include_ok_false_and_error_text() {
-        let _guard = dhw_http_test_lock().lock().await;
-        let state = test_app_state(dead_test_pg());
+        let socket = refusing_socket();
+        let state = AppState {
+            ebusd_addr: socket.local_addr().unwrap().to_string(),
+            ..test_app_state(dead_test_pg())
+        };
 
         let Json(resp) = api_dhw_boost(State(state)).await;
 
@@ -3768,7 +3769,6 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn dhw_status_combines_ebusd_and_db_readings_into_one_snapshot() {
-        let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([
             ("read -f -c 700 HwcSFMode".to_string(), "load".to_string()),
@@ -3785,13 +3785,16 @@ gap_dissolved = 2.0
                 "47.25".to_string(),
             ),
         ]));
-        let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands.clone()).await;
         let pg = Arc::new(FakePg::default().with_query_result(
             CURRENT_T1_QUERY,
             12.75,
             "2026-04-11T11:15:00Z",
         ));
-        let state = test_app_state(pg);
+        let state = AppState {
+            ebusd_addr,
+            ..test_app_state(pg)
+        };
 
         let Json(resp) = api_dhw_status(State(state)).await;
 
@@ -3814,13 +3817,16 @@ gap_dissolved = 2.0
             ]
         );
 
-        let _ = ebusd.await;
+        ebusd.await.unwrap();
     }
 
     #[tokio::test]
     async fn dhw_status_falls_back_to_safe_defaults_when_upstream_reads_fail() {
-        let _guard = dhw_http_test_lock().lock().await;
-        let state = test_app_state(dead_test_pg());
+        let socket = refusing_socket();
+        let state = AppState {
+            ebusd_addr: socket.local_addr().unwrap().to_string(),
+            ..test_app_state(dead_test_pg())
+        };
 
         let Json(resp) = api_dhw_status(State(state)).await;
 
@@ -3842,7 +3848,6 @@ gap_dissolved = 2.0
 
     #[tokio::test]
     async fn dhw_status_malformed_numeric_replies_default_only_the_affected_fields() {
-        let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = Arc::new(std::collections::HashMap::from([
             ("read -f -c 700 HwcSFMode".to_string(), "auto".to_string()),
@@ -3859,13 +3864,16 @@ gap_dissolved = 2.0
                 "bad-temp".to_string(),
             ),
         ]));
-        let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands.clone()).await;
         let pg = Arc::new(FakePg::default().with_query_result(
             CURRENT_T1_QUERY,
             12.75,
             "2026-04-11T11:15:00Z",
         ));
-        let state = test_app_state(pg);
+        let state = AppState {
+            ebusd_addr,
+            ..test_app_state(pg)
+        };
 
         let Json(resp) = api_dhw_status(State(state)).await;
 
@@ -3888,7 +3896,7 @@ gap_dissolved = 2.0
             ]
         );
 
-        let _ = ebusd.await;
+        ebusd.await.unwrap();
     }
 
     #[tokio::test]
