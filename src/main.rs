@@ -929,6 +929,13 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
     -webkit-tap-highlight-color: transparent;
   }
   .mode-btn:active { background: #333; }
+  #comfort-form { display: grid; gap: 10px; }
+  #comfort-form label { display: grid; gap: 3px; }
+  #comfort-form select, #comfort-form input {
+    width: 100%; min-width: 0; padding: 8px; font: inherit;
+    color: inherit; background: #222; border: 1px solid #666; border-radius: 8px;
+  }
+  #comfort-form [hidden] { display: none; }
   .heating-info {
     font-size: 13px;
     color: #666;
@@ -967,12 +974,41 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
     </div>
     <div class="heating-info" id="heating-reason"></div>
     <div role="status" id="heating-result"></div>
-    <details><summary>Record Aldora cold feedback</summary>
-      <p>Observation only. No heating change. Leave the time blank for now.</p>
-      <label>When she felt cold: <input id="cold-time" type="datetime-local"></label>
-      <button class="mode-btn" id="cold-save" onclick="recordCold()">Save cold report</button>
-      <div role="status" id="cold-result"></div>
-    </details>
+  </div>
+
+  <div class="section">
+    <h2>Room comfort</h2>
+    <form id="comfort-form">
+      <label>Who
+        <select id="comfort-person" required>
+          <option value="">Choose a person</option>
+          <option>Jack</option><option>Carol</option><option>Elvina</option><option>Aldora</option><option>Sterling</option>
+        </select>
+      </label>
+      <label>Room
+        <select id="comfort-room" required>
+          <option value="">Choose a room</option>
+          <option value="aldora">Aldora’s room</option><option value="bathroom">Bathroom</option>
+          <option value="conservatory">Conservatory</option><option value="elvina">Elvina’s room</option>
+          <option value="front">Front room</option><option value="hall">Hall</option>
+          <option value="jackcarol">Jack and Carol’s room</option><option value="kitchen">Kitchen</option>
+          <option value="landing">Landing</option><option value="leather">Leather</option>
+          <option value="office">Office</option><option value="shower">Shower room</option>
+          <option value="sterling">Sterling’s room</option><option value="top_landing">Top landing</option>
+          <option value="_other">Other room</option>
+        </select>
+      </label>
+      <label id="comfort-other-label" hidden>Room name <input id="comfort-other" maxlength="80"></label>
+      <label>How did it feel?
+        <select id="comfort-sensation" required>
+          <option value="">Choose hot or cold</option>
+          <option value="too_hot">Too hot</option><option value="too_cold">Too cold</option>
+        </select>
+      </label>
+      <label>When (leave blank for now) <input id="comfort-time" type="datetime-local"></label>
+      <button type="submit" class="mode-btn" id="comfort-save">Save comfort report</button>
+      <div role="status" id="comfort-result">Records an observation. Does not change the heating.</div>
+    </form>
   </div>
 
   <div class="section">
@@ -1171,32 +1207,58 @@ async function heatingAction(action) {
   await updateHeating();
 }
 
-// Keep the observation ID on an ambiguous response, including a page reload.
-async function recordCold() {
-  const el = document.getElementById('cold-result'), btn = document.getElementById('cold-save');
-  const time = document.getElementById('cold-time').value;
+// An ambiguous POST must keep its ID *and* original observation time on retry.
+const comfort = id => document.getElementById('comfort-' + id);
+const comfortKey = 'heating.pendingComfort';
+function showRoomInput() {
+  const other = comfort('room').value === '_other';
+  comfort('other-label').hidden = !other;
+  comfort('other').required = other;
+}
+comfort('room').addEventListener('change', showRoomInput);
+function restoreComfort() {
+  const draft = JSON.parse(sessionStorage.getItem(comfortKey) || 'null');
+  if (!draft) return;
+  for (const id of ['person', 'room', 'other', 'sensation', 'time']) comfort(id).value = draft.fields[id];
+  showRoomInput();
+  comfort('result').textContent = 'Previous report not confirmed. Retry unchanged to check it.';
+}
+comfort('form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const btn = comfort('save'), result = comfort('result');
+  if (btn.disabled) return;
   btn.disabled = true;
   try {
-    const key = 'heating.pendingCold';
-    // A retry of an unconfirmed submission must send the same timestamp + ID.
-    let pending = JSON.parse(sessionStorage.getItem(key) || 'null');
-    if (!pending || pending.input !== time) {
-      const when = time ? new Date(time) : new Date();
-      if (!Number.isFinite(when.getTime()) || when > new Date()) throw new Error('Choose a time in the past.');
+    const fields = Object.fromEntries(['person','room','other','sensation','time']
+      .map(id => [id, comfort(id).value]));
+    if (fields.room !== '_other') fields.other = '';
+    const room = fields.room === '_other' ? fields.other.trim() : fields.room;
+    if (!fields.person || !room || !fields.sensation) throw new Error('Choose a person, room and feeling.');
+    let draft = JSON.parse(sessionStorage.getItem(comfortKey) || 'null');
+    if (!draft || JSON.stringify(draft.fields) !== JSON.stringify(fields)) {
+      const when = fields.time ? new Date(fields.time) : new Date();
+      if (!Number.isFinite(when.getTime()) || when > new Date()) throw new Error('Choose now or a time in the past.');
       const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
-      pending = {input:time, body:{observation_id:id, observed_at:when.toISOString()}};
-      sessionStorage.setItem(key, JSON.stringify(pending));
+      draft = {fields, body:{observation_id:id, observed_at:when.toISOString(),
+        person:fields.person, room, sensation:fields.sensation}};
+      sessionStorage.setItem(comfortKey, JSON.stringify(draft));
     }
     const r = await fetch('/api/heating/feedback', {method:'POST',
-      headers:{'Content-Type':'application/json'}, body:JSON.stringify(pending.body)});
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(draft.body)});
     const d = await r.json();
-    if (!r.ok || d.ok !== true) throw new Error(d.error || 'Not acknowledged; retry to check.');
-    sessionStorage.removeItem(key);
-    document.getElementById('cold-time').value = '';
-    el.textContent = 'Recorded for ' + new Date(d.observed_at).toLocaleString() + '. No heating change.';
-  } catch (e) { el.textContent = 'Not confirmed: ' + e.message; }
+    if (!r.ok || d.ok !== true || d.observation_id !== draft.body.observation_id
+        || d.person !== draft.body.person || d.room !== draft.body.room || d.sensation !== draft.body.sensation
+        || Date.parse(d.observed_at) !== Date.parse(draft.body.observed_at))
+      throw new Error(d.error || 'No matching receipt. Retry to check.');
+    sessionStorage.removeItem(comfortKey);
+    comfort('time').value = '';
+    comfort('sensation').value = '';
+    result.textContent = 'Recorded: ' + d.person + ', ' + d.room + ', ' + d.sensation.replace('_',' ')
+      + ' at ' + new Date(d.observed_at).toLocaleString() + '.';
+  } catch (e) { result.textContent = 'Not confirmed: ' + e.message; }
   btn.disabled = false;
-}
+});
+try { restoreComfort(); } catch { comfort('result').textContent = 'Unable to read the pending report on this device.'; }
 
 buildLights();
 updateHotWater();
@@ -2458,8 +2520,10 @@ mod tests {
                             requests
                                 .lock()
                                 .expect("recorded requests mutex")
-                                .push(("POST /trial/feedback".into(), Some(body)));
-                            Json(serde_json::json!({"ok":true,"observation_id":"cold-1"}))
+                                .push(("POST /trial/feedback".into(), Some(body.clone())));
+                            let mut receipt = body;
+                            receipt["ok"] = true.into();
+                            Json(receipt)
                         }
                     }
                 }),
@@ -4338,15 +4402,17 @@ gap_dissolved = 2.0
     }
 
     #[tokio::test]
-    async fn cold_feedback_only_forwards_the_timestamped_observation() {
+    async fn comfort_feedback_only_forwards_the_timestamped_observation() {
         let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let server = spawn_heating_test_server(requests.clone()).await;
-        let body =
-            serde_json::json!({"observation_id":"cold-1","observed_at":"2026-11-29T08:00:00Z"});
+        let body = serde_json::json!({"observation_id":"comfort-1","observed_at":"2026-11-29T08:00:00Z",
+                "person":"Carol","room":"kitchen","sensation":"too_hot"});
         let Json(reply) =
             api_heating_feedback(State(test_app_state(dead_test_pg())), Json(body.clone())).await;
         assert_eq!(reply["ok"], true);
+        assert_eq!(reply["observation_id"], body["observation_id"]);
+        assert_eq!(reply["room"], body["room"]);
         assert_eq!(
             *requests.lock().unwrap(),
             vec![("POST /trial/feedback".into(), Some(body))]
