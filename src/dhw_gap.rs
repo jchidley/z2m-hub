@@ -7,9 +7,6 @@ use crate::plausible_water_temp;
 pub(crate) const POLL_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-// The source in the restart replays is on a ten-second grid. Tolerate polling
-// jitter, not an entire missed history sample. Live polls can miss a source
-// sample by racing the ingester, so use a separate live continuity limit.
 const METER_HISTORY_GAP: TimeDelta = TimeDelta::seconds(15);
 const LIVE_METER_GAP: TimeDelta = TimeDelta::seconds(25);
 const THERMAL_HISTORY_GAP: TimeDelta = TimeDelta::seconds(60);
@@ -61,8 +58,6 @@ impl MeterSample {
     }
 }
 
-/// Include short wash-up readings between loop polls. Only the last row is
-/// paired with the current eBUS observation. A real hole still fails follows().
 pub(crate) async fn poll_window(
     pg: &(impl GenericClient + Sync),
 ) -> Result<Vec<MeterSample>, tokio_postgres::Error> {
@@ -108,8 +103,6 @@ pub(crate) struct RestartRange {
 
 impl RestartRange {
     pub fn still_supported(self, volume: f64, t1: f64, storage: f64) -> bool {
-        // Any advance introduces uncertainty at both quantized endpoints (up
-        // to 20 L wide). Don't roll the lower/upper bounds forward as points.
         volume == self.volume && stable_outlet(t1, self.t1) && stable_storage(storage, self.storage)
     }
 }
@@ -168,8 +161,6 @@ fn covered<T>(
         })
 }
 
-// In a non-flat bracket the true draw can differ from the advance
-// by one 10 L step in either direction. That cannot support this range.
 fn flat_meter_bracket(
     saved: &Checkpoint,
     history: &[MeterSample],
@@ -201,8 +192,6 @@ pub(crate) async fn restart_range(
     storage: f64,
     capacity: f64,
 ) -> Result<Option<RestartRange>, tokio_postgres::Error> {
-    // LIMIT before checking eligibility: NULL is an authoritative invalidation,
-    // not permission to try the preceding numeric checkpoint.
     let Some(row) = pg
         .query_opt(
             "SELECT time, remaining_litres, t1, hwc_storage, charge_state FROM dhw
@@ -260,8 +249,6 @@ pub(crate) async fn restart_range(
     let Some(start) = flat_meter_bracket(&saved, &meter, current, volume) else {
         return Ok(None);
     };
-    // Never infer what heat was added or lost from the meter. Check both
-    // independent history streams over the interval established by its bracket.
     let thermal_since = start - THERMAL_HISTORY_GAP;
     let statuses = pg
         .query(
@@ -302,8 +289,6 @@ pub(crate) async fn restart_range(
     if !no_reported_reheat || !stable_lower_temperature {
         return Ok(None);
     }
-    // The single configured stream stayed flat over a bracket wider than
-    // sample-to-write lag. This limits draw to one step, not exactly zero.
     let max = saved.litres.min(capacity);
     let min = (max - METER_STEP_LITRES).max(0.0);
     Ok((min < max).then_some(RestartRange {

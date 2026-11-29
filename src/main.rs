@@ -19,29 +19,18 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
-/// DHW configuration loaded from z2m-hub.toml
 #[derive(Debug, Clone, Deserialize)]
 struct DhwConfig {
-    /// Usable litres from a full charge at 45°C
     full_litres: f64,
-    /// T1 decay rate in standby (°C/h)
     t1_decay_rate: f64,
-    /// Below this T1, capacity starts scaling down
     reduced_t1: f64,
-    /// HwcStorage crash threshold during draw (°C drop)
     hwc_crash_threshold: f64,
-    /// Volume above HwcStorage sensor (litres)
     vol_above_hwc: f64,
-    /// Minimum draw flow rate (L/h)
     draw_flow_min: f64,
-    /// Gap threshold for sharp thermocline (°C)
     gap_sharp: f64,
-    /// Gap threshold for dissolved thermocline (°C)
     gap_dissolved: f64,
-    /// Minimum sane full_litres from database autoload
     #[serde(default = "default_full_litres_min")]
     full_litres_min: f64,
-    /// Maximum sane full_litres from database autoload
     #[serde(default = "default_full_litres_max")]
     full_litres_max: f64,
 }
@@ -66,7 +55,6 @@ fn default_db_user() -> String {
     "energy".to_string()
 }
 
-/// PostgreSQL/TimescaleDB connection configuration
 #[derive(Debug, Clone, Deserialize)]
 struct DatabaseConfig {
     #[serde(default = "default_db_host")]
@@ -79,15 +67,11 @@ struct DatabaseConfig {
     user: String,
 }
 
-/// Name of the systemd credential containing the PostgreSQL password.
-/// Provisioned via `systemd-creds encrypt` and loaded by `LoadCredentialEncrypted=`
-/// in the systemd unit file.
 const PG_CREDENTIAL_NAME: &str = "pgpassword";
 
 #[async_trait]
 trait PgAccess: Send + Sync {
     async fn query_f64(&self, query: &str) -> (f64, String);
-    /// True if the row was saved. A failed write is retried on a usable tick.
     async fn write_dhw(&self, s: &DhwState) -> bool;
 }
 
@@ -146,14 +130,7 @@ impl PgAccess for ReconnectingPg {
 }
 
 impl DatabaseConfig {
-    /// Resolve the password in priority order:
-    /// 1. systemd credential ($CREDENTIALS_DIRECTORY/pgpassword) — encrypted at rest
-    /// 2. PGPASSWORD env var — for dev and CI
-    ///
-    /// No plaintext password fields exist in the config struct — secrets must
-    /// not live in TOML files that could be committed or left world-readable.
     fn resolve_password(&self) -> Option<String> {
-        // 1. systemd credential (encrypted at rest via systemd-creds)
         if let Ok(creds_dir) = std::env::var("CREDENTIALS_DIRECTORY") {
             let path = format!("{creds_dir}/{PG_CREDENTIAL_NAME}");
             if let Ok(pw) = std::fs::read_to_string(&path) {
@@ -163,7 +140,6 @@ impl DatabaseConfig {
                 }
             }
         }
-        // 2. PGPASSWORD env var
         std::env::var("PGPASSWORD").ok()
     }
 
@@ -242,38 +218,26 @@ impl HubConfig {
 
 const CONFIG_PATH: &str = "/etc/z2m-hub.toml";
 
-/// Z2M WebSocket message format
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Z2mMessage {
     topic: String,
     payload: serde_json::Value,
 }
 
-/// Shared automation state
 struct AutomationState {
-    /// When the lights should turn off (None = not scheduled)
     lights_off_at: Option<Instant>,
-    /// When manual override expires (None = automation active)
     suppressed_until: Option<Instant>,
-    /// Last known illuminance per motion sensor
     illuminance: std::collections::HashMap<String, f64>,
-    /// Per-light grace window after an automation ON where OFF reports are treated as stale/failed confirmations
     ignore_off_until: std::collections::HashMap<String, Instant>,
 }
 
-/// DHW charge/discharge state label
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum DhwChargeState {
-    /// Fully charged from qualified hot evidence.
     Full,
-    /// Partially charged (no crossover or low T1)
     Partial,
-    /// Standing idle, decaying
     Standby,
-    /// Currently charging — below-T1 heating phase
     ChargingBelow,
-    /// Currently charging — uniform heating phase (post-crossover)
     ChargingUniform,
 }
 
@@ -293,7 +257,6 @@ impl std::fmt::Display for DhwChargeState {
 enum ChargeObservation {
     Idle,
     Charging,
-    // No trustworthy idle-to-active edge. An end from here cannot refill.
     UntrackedCharge,
 }
 
@@ -313,58 +276,37 @@ impl Quantity {
     }
 }
 
-/// DHW tracking state — physics-based model per dhw-cylinder-analysis.md
 #[cfg_attr(test, derive(Clone))]
 struct DhwState {
-    /// Runtime full capacity (config value, possibly upgraded by database autoload)
     full_litres: f64,
     quantity: Quantity,
-    // Phone history only, never a model/DB input. Time is the source meter sample.
     last_known: Option<(chrono::DateTime<Utc>, f64)>,
     last_sample: Option<MeterSample>,
-    /// Last usable physical heat observation; short bus faults cannot refill or erase water.
     last_heat: Option<chrono::DateTime<Utc>>,
-    /// Draw down from the first hot crossover even before the charge ends.
     full_candidate: Option<Balance>,
-    /// Gap-only partial credit is unsupported when water left during the charge.
     charge_had_draw: bool,
-    /// Persist a changed estimate or invalidation on the next write attempt.
     pending_write: bool,
-    /// Measured lower-probe reference behind this draw-down, not a crossover flag.
     hot_reference_at: Option<chrono::DateTime<Utc>>,
-    /// Whether the Multical-backed inputs needed for litre reporting are stale
     multical_stale: bool,
-    /// Latest observed Multical timestamp from the PostgreSQL polling helpers
     multical_timestamp: String,
 
-    // ── Crossover tracking ──
-    /// T1 when charge started (the threshold HwcStorage must reach)
     t1_at_charge_start: f64,
-    /// Whether HwcStorage crossed T1_at_charge_start during this charge
     crossover_achieved: bool,
 
-    // ── Post-charge state ──
-    /// T1 at the moment charging ended
     t1_at_charge_end: f64,
-    /// HwcStorageTemp at the moment charging ended
     hwc_at_charge_end: f64,
-    /// When the last charge ended (for standby decay)
     charge_end_time: Option<std::time::Instant>,
-    /// Temperature-decayed effective T1 (drops 0.25°C/h in standby)
     effective_t1: f64,
 
-    // ── Cached sensor readings ──
     current_t1: f64,
     current_hwc: f64,
 
-    // ── Flags ──
     charge_observation: ChargeObservation,
     charge_status_unavailable: bool,
     storage_unavailable: bool,
     charge_state: DhwChargeState,
 }
 
-/// Shared app state for axum handlers
 #[derive(Clone)]
 struct AppState {
     http_client: reqwest::Client,
@@ -379,13 +321,11 @@ const LIGHTS: &[&str] = &["landing", "hall", "top_landing"];
 const MOTION_LIGHTS: &[&str] = &["landing", "hall"];
 const OFF_DELAY: Duration = Duration::from_secs(300);
 const OFF_REPORT_GRACE: Duration = Duration::from_secs(2);
-// Quiet devices need not publish: ask the bridge for an application event before reconnecting.
 const Z2M_IDLE: Duration = Duration::from_secs(300);
 const Z2M_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const HTTP_PORT: u16 = 3030;
 
-/// Motion sensor config: (name, illuminance threshold)
 const MOTION_SENSORS: &[(&str, f64)] = &[("landing_motion", 15.0), ("hall_motion", 15.0)];
 
 #[tokio::main]
@@ -406,7 +346,6 @@ async fn main() {
         ignore_off_until: std::collections::HashMap::new(),
     }));
 
-    // Channel for sending commands to Z2M
     let (cmd_tx, _) = broadcast::channel::<Z2mMessage>(64);
 
     let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::<
@@ -466,7 +405,6 @@ async fn main() {
     let dhw_pg = pg.clone();
     let dhw_state_loop = dhw_state.clone();
 
-    // Build axum router
     let app = axum::Router::new()
         .route("/", get(page_home))
         .route("/api/hot-water", get(api_hot_water))
@@ -510,9 +448,6 @@ async fn main() {
     }
 }
 
-// ── HTTP handlers ───────────────────────────────────────────────────────────
-
-// A recorded estimate is display history, not a new meter sample or a restart baseline.
 const PHONE_CHECKPOINT_QUERY: &str = "SELECT remaining_litres::float8, time FROM dhw
     WHERE time <= now() AND model_version IN (2,3,4) AND remaining_litres >= 0
     AND remaining_litres < 'Infinity'::float8 ORDER BY time DESC LIMIT 1";
@@ -577,9 +512,6 @@ async fn hot_water_snapshot(
     Json(view)
 }
 
-/// Query PostgreSQL for a single f64 value. Returns `(0.0, "")` on any error
-/// or empty result — preserving the safety-critical zero-default fallback
-/// contract so the DHW model starts from zeros and recovers naturally.
 async fn query_pg_f64<C>(
     pg: &C,
     query: &str,
@@ -697,8 +629,6 @@ enum ChargeStatus {
 }
 
 fn classify_charge_status(status: Option<&str>) -> ChargeStatus {
-    // Status01: flow;return;outside;dhw;storage;pumpstate. ebusd uses '-'
-    // for an unavailable temperature; it can still report the pump state.
     let pump = status.and_then(|reply| {
         let mut fields = reply.split(';');
         for _ in 0..5 {
@@ -728,7 +658,6 @@ fn circuit_temps(status: &str) -> (Option<StorageTemp>, Option<StorageTemp>) {
 }
 
 async fn api_dhw_boost(State(_state): State<AppState>) -> Json<serde_json::Value> {
-    // HwcSFMode "load" = one-shot cylinder charge, reverts to auto when done
     match ebusd_command("write -c 700 HwcSFMode load").await {
         Ok(resp) if resp == "done" => {
             info!("HTTP: DHW boost (HwcSFMode=load) requested");
@@ -753,7 +682,6 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
         .await
         .unwrap_or_default();
     let dhw_circuit_active = classify_charge_status(Some(&status)) == ChargeStatus::Active;
-    // The button reflects a pending user request too; the estimator never does.
     let charging = sfmode == "load" || dhw_circuit_active;
     let (flow_temp, return_temp) = circuit_temps(&status);
     let target_temp: f64 = ebusd_command("read -f -c 700 HwcTempDesired")
@@ -762,10 +690,8 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
         .parse()
         .unwrap_or(0.0);
 
-    // T1 (hot out) from emondhw Multical via PostgreSQL
     let (t1, t1_ts) = get_current_t1(state.pg.as_ref()).await;
 
-    // HwcStorageTemp — VR 10 NTC in cylinder dry pocket, above bottom coil
     let cylinder_temp = get_hwc_storage_temp().await;
 
     Json(serde_json::json!({
@@ -816,12 +742,10 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
     margin-bottom: 10px;
   }
 
-  /* Hot water */
   .litres { font-size: 36px; font-weight: 700; }
   .water-temps { margin-top: 5px; color: #bbb; font-size: 15px; }
   .hw-age { color: #aaa; font-size: 16px; white-space: nowrap; }
 
-  /* Lights */
   .light-row {
     display: flex;
     align-items: center;
@@ -864,7 +788,6 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
   }
   .toggle.on::after { transform: translateX(20px); }
 
-  /* Boost button */
   .boost-btn {
     margin-top: 10px;
     width: 100%;
@@ -890,7 +813,6 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
     50% { opacity: 0.5; }
   }
 
-  /* Heating */
   .heating-mode {
     font-size: 28px;
     font-weight: 700;
@@ -996,7 +918,6 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
 <script>
 const LIGHTS = ['landing', 'hall', 'top_landing'];
 
-// Display history only. Never feed a cached reading back to the hub.
 const waterKey = 'hotWater.displayReading.v1';
 let lastWater = null;
 function validWater(r) {
@@ -1023,7 +944,7 @@ function renderHotWater() {
 try {
   const saved = JSON.parse(localStorage.getItem(waterKey));
   if (validWater(saved)) lastWater = saved;
-} catch { /* Storage is optional. */ }
+} catch {}
 renderHotWater();
 async function updateHotWater() {
   try {
@@ -1037,7 +958,7 @@ async function updateHotWater() {
       renderHotWater();
       try { localStorage.setItem(waterKey, JSON.stringify(reading)); } catch {}
     }
-  } catch { /* Keep the amount and its original time if this request fails. */ }
+  } catch {}
 }
 
 function buildLights() {
@@ -1115,7 +1036,6 @@ async function updateDhwStatus() {
   } catch(e) { showWaterTemps({}); console.error(e); }
 }
 
-// ── Heating MVP ──
 async function updateHeating() {
   const el = document.getElementById('heating-mode');
   const reason = document.getElementById('heating-reason');
@@ -1155,7 +1075,6 @@ async function heatingAction(action) {
   await updateHeating();
 }
 
-// An ambiguous POST must keep its ID *and* original observation time on retry.
 const comfort = id => document.getElementById('comfort-' + id);
 const comfortKey = 'heating.pendingComfort';
 function showRoomInput() {
@@ -1225,8 +1144,6 @@ setInterval(updateHeating, 15000);
 </body>
 </html>"#;
 
-// ── Heating MVP proxy ────────────────────────────────────────────────────────
-
 const HEATING_MVP_URL: &str = "http://127.0.0.1:3031";
 
 fn heating_proxy_json(
@@ -1261,8 +1178,6 @@ async fn api_heating_status(State(state): State<AppState>) -> Json<serde_json::V
     Json(heating_proxy_json(result, false))
 }
 
-// Only these operations may cross the heating proxy. Never translate an action
-// to legacy /kill or /mode/occupied when running against an older controller.
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum HeatingAction {
@@ -1325,8 +1240,6 @@ async fn relay_heating_request(request: reqwest::RequestBuilder) -> Json<serde_j
     Json(heating_proxy_json(result, true))
 }
 
-// ── DHW tracking loop (physics-based model) ────────────────────────────────
-
 const CURRENT_T1_QUERY: &str = "SELECT t1, time FROM ( \
     SELECT dhw_t1::float8 AS t1, time FROM multical \
     WHERE time >= now() - interval '1 hour' ORDER BY time DESC LIMIT 1 \
@@ -1341,7 +1254,6 @@ async fn get_current_t1(pg: &dyn PgAccess) -> (f64, String) {
     }
 }
 
-/// This cylinder stores liquid water. Use physical bounds, not a comfort-temperature cutoff.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 struct StorageTemp(f64);
 
@@ -1393,19 +1305,15 @@ fn dhw_write_row(s: &DhwState) -> DhwWriteRow {
             s.charge_state.to_string()
         },
         crossover: s.crossover_achieved,
-        // Bottom zone is "hot" when HwcStorage is significantly above mains (~20°C)
         bottom_zone_hot: (!s.storage_unavailable).then_some(s.current_hwc > 30.0),
     }
 }
 
-/// Log failures without stopping the loop; the caller can retry the latest estimate.
 async fn write_dhw_to_pg<C>(pg: &C, s: &DhwState) -> bool
 where
     C: tokio_postgres::GenericClient + Sync,
 {
     if !matches!(s.quantity, Quantity::Known(_)) {
-        // A NULL marker, not zero and not a skipped write: downstream consumers
-        // must see that the older numeric estimate is no longer authoritative.
         return match pg
             .execute(
                 "INSERT INTO dhw (time, remaining_litres, model_version, charge_state)
@@ -1448,7 +1356,6 @@ where
     }
 }
 
-/// Apply standby decay: T1 drops at configured rate, mark standby below reduced_t1
 fn apply_standby_decay_for_elapsed_hours(s: &mut DhwState, cfg: &DhwConfig, hours: f64) {
     s.effective_t1 = s.t1_at_charge_end - cfg.t1_decay_rate * hours;
 
@@ -1457,14 +1364,10 @@ fn apply_standby_decay_for_elapsed_hours(s: &mut DhwState, cfg: &DhwConfig, hour
         DhwChargeState::ChargingBelow | DhwChargeState::ChargingUniform
     );
 
-    // Below reduced_t1, don't reduce remaining — the water is still there,
-    // just lukewarm. The SPA shows colour (blue/amber/red) for temperature.
-    // Only mark as standby once charging is no longer active.
     if !charging_active && s.effective_t1 < cfg.reduced_t1 {
         s.charge_state = DhwChargeState::Standby;
     }
 
-    // Mark as standby after 2h.
     if !charging_active && hours >= 2.0 {
         s.charge_state = DhwChargeState::Standby;
     }
@@ -1477,8 +1380,6 @@ fn apply_standby_decay(s: &mut DhwState, cfg: &DhwConfig) {
     }
 }
 
-/// Determine remaining litres after a no-crossover charge ends.
-/// Uses the gap between T1 and HwcStorage to estimate thermocline state.
 fn partial_charge_litres(prior: f64, capacity: f64, gap: f64, cfg: &DhwConfig) -> f64 {
     let target = prior.max(capacity.min(177.0));
     if gap <= cfg.gap_dissolved {
@@ -1498,7 +1399,6 @@ fn apply_autoload(current: f64, recommended: f64, min: f64, max: f64) -> Option<
     }
 }
 
-// Limit the time a metered point can outlive unobserved heating.
 const HEAT_OBSERVATION_GAP: chrono::TimeDelta = chrono::TimeDelta::minutes(3);
 
 fn forget_charge(s: &mut DhwState) {
@@ -1619,7 +1519,6 @@ fn apply_dhw_sample(
         || (before.is_some()
             && (s.quantity.litres() != before || stepped || (previous_flow > 0. && flow == 0.)));
     let Some(hwc) = heat else {
-        // We can still account for this water; an unwitnessed charge earns no credit.
         forget_charge(s);
         return write;
     };
@@ -1662,7 +1561,6 @@ fn apply_dhw_sample(
                     };
                     write = true;
                 } else if let Quantity::Known(b) = &mut s.quantity {
-                    // Never use the partial-charge gap to cancel a measured draw on this tick.
                     if !s.charge_had_draw && !overlap && t1 >= 44. && hwc >= 40. {
                         b.credit_charge(partial_charge_litres(
                             b.litres(),
@@ -1681,7 +1579,6 @@ fn apply_dhw_sample(
                 s.effective_t1 = t1;
                 s.charge_end_time = Some(std::time::Instant::now());
             } else if s.charge_observation == ChargeObservation::UntrackedCharge {
-                // Missing charge end: don't keep advertising "charging" once independently idle.
                 s.charge_state = DhwChargeState::Standby;
             }
             s.charge_observation = ChargeObservation::Idle;
@@ -1746,7 +1643,6 @@ async fn dhw_tracking_loop(
 ) {
     let cfg = &config.dhw;
 
-    // Autoload recommended capacity from database (written by dhw-inflection-detector.py)
     {
         let (recommended, _) = tokio::time::timeout(
             IO_TIMEOUT,
@@ -1811,8 +1707,6 @@ async fn dhw_tracking_loop(
         let charge_status = charge_status.unwrap_or(ChargeStatus::Unknown);
         let hwc = hwc.ok().flatten();
 
-        // Keep the first observation separate from the write timestamp.
-        // Do not re-anchor an older DHW row to a later, more convenient sample.
         if first {
             first = false;
             let capacity = state.lock().await.full_litres;
@@ -1890,8 +1784,6 @@ async fn dhw_tracking_loop(
     }
 }
 
-// ── Timer loop ──────────────────────────────────────────────────────────────
-
 async fn timer_loop(state: Arc<Mutex<AutomationState>>, cmd_tx: broadcast::Sender<Z2mMessage>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -1912,8 +1804,6 @@ async fn timer_loop(state: Arc<Mutex<AutomationState>>, cmd_tx: broadcast::Sende
         }
     }
 }
-
-// ── Z2M WebSocket ───────────────────────────────────────────────────────────
 
 async fn z2m_connection_loop(
     url: &str,
@@ -2000,8 +1890,6 @@ async fn z2m_connection_loop(
     }
 }
 
-// ── Z2M message handler ────────────────────────────────────────────────────
-
 async fn handle_z2m_message(
     text: &str,
     state: &Arc<Mutex<AutomationState>>,
@@ -2016,7 +1904,6 @@ async fn handle_z2m_message(
         }
     };
 
-    // Cache device state for any non-bridge topic
     if !msg.topic.starts_with("bridge/") && !msg.topic.contains('/') {
         let mut zs = z2m_state.lock().await;
         zs.insert(msg.topic.clone(), msg.payload.clone());
@@ -2045,7 +1932,6 @@ async fn handle_z2m_message(
                 }
             }
 
-            // Clear expired suppression
             if let Some(until) = s.suppressed_until {
                 if Instant::now() >= until {
                     s.suppressed_until = None;
@@ -2055,7 +1941,6 @@ async fn handle_z2m_message(
             if let Some(occupancy) = msg.payload.get("occupancy").and_then(|v| v.as_bool()) {
                 if occupancy {
                     if s.suppressed_until.is_some() {
-                        // Automation suppressed by manual override — ignore motion
                     } else if s.lights_off_at.is_some() {
                         s.lights_off_at = Some(Instant::now() + OFF_DELAY);
                         info!("Motion on {topic} — lights already on, reset timer");
@@ -2084,7 +1969,6 @@ async fn handle_z2m_message(
                 }
             }
         }
-        // Detect manual off on a motion light — cancel automation + suppress re-trigger
         topic if MOTION_LIGHTS.contains(&topic) => {
             if let Some(state_val) = msg.payload.get("state").and_then(|v| v.as_str()) {
                 if state_val == "OFF" {
@@ -2114,7 +1998,6 @@ async fn handle_z2m_message(
         }
         _ => {}
     }
-    // Outgoing commands, even if echoed, are not evidence of a live event stream.
     (!msg.topic.is_empty() && !msg.topic.contains('/'))
         || matches!(
             msg.topic.as_str(),
@@ -2130,7 +2013,44 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    /// Historical 177 L calibration for existing model fixtures.
+    #[test]
+    fn every_leaf_test_spec_names_a_registered_test() {
+        let list = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "--format", "terse"])
+            .output()
+            .unwrap();
+        assert!(list.status.success());
+        let stdout = String::from_utf8(list.stdout).unwrap();
+        let registered: std::collections::HashSet<_> = stdout
+            .lines()
+            .filter_map(|line| line.strip_suffix(": test"))
+            .collect();
+
+        let mut heading = "";
+        let mut depth = 0;
+        let mut linked = false;
+        for line in include_str!("../lat.md/tests.md").lines() {
+            if let Some((hashes, _)) = line.split_once(' ') {
+                if !hashes.is_empty() && hashes.bytes().all(|c| c == b'#') {
+                    if hashes.len() <= depth {
+                        assert!(linked, "{heading} has no test mapping");
+                    }
+                    heading = line;
+                    depth = hashes.len();
+                    linked = false;
+                }
+            }
+            if let Some(names) = line.strip_prefix("Tests: ") {
+                for name in names.split(", ") {
+                    let name = name.trim_matches('`');
+                    assert!(registered.contains(name), "{heading}: unknown test {name}");
+                }
+                linked = true;
+            }
+        }
+        assert!(linked, "{heading} has no test mapping");
+    }
+
     fn test_cfg() -> DhwConfig {
         DhwConfig {
             full_litres: 177.0,
@@ -2159,7 +2079,6 @@ mod tests {
         }
     }
 
-    /// Build a DhwState with sensible defaults for testing
     fn test_state() -> DhwState {
         DhwState {
             full_litres: 177.0,
@@ -2253,27 +2172,20 @@ mod tests {
         result
     }
 
-    /// Create a PG client whose connection task is immediately dropped.
-    /// Every query will fail — perfect for testing zero-default fallback
-    /// and fire-and-forget write contracts.
     async fn dead_pg_client() -> Arc<tokio_postgres::Client> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral port for PG mock");
         let addr = listener.local_addr().expect("get local addr");
-        // Spawn a minimal PG handshake acceptor so connect() succeeds
         let accept_handle = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut stream, _) = listener.accept().await.expect("accept PG connection");
-            // Read the startup message
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf).await;
-            // Send AuthenticationOk + ReadyForQuery
-            let auth_ok: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0]; // AuthenticationOk
-            let ready: &[u8] = &[b'Z', 0, 0, 0, 5, b'I']; // ReadyForQuery(Idle)
+            let auth_ok: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0];
+            let ready: &[u8] = &[b'Z', 0, 0, 0, 5, b'I'];
             stream.write_all(auth_ok).await.expect("send auth ok");
             stream.write_all(ready).await.expect("send ready");
-            // Drop immediately — connection dies, all future queries fail
             drop(stream);
         });
         let (client, connection) = tokio_postgres::connect(
@@ -2282,11 +2194,8 @@ mod tests {
         )
         .await
         .expect("connect to mock PG");
-        // Spawn connection but it will die when the mock drops
         tokio::spawn(connection);
-        // Wait for the mock acceptor to finish
         let _ = accept_handle.await;
-        // Small delay so the connection task notices the drop
         tokio::time::sleep(Duration::from_millis(10)).await;
         Arc::new(client)
     }
@@ -2590,7 +2499,6 @@ mod tests {
     }
 
     #[test]
-    // @lat: [[tests#DHW no crossover#Partial credit uses the calibrated gap boundaries]]
     fn partial_credit_interpolates_but_never_claims_calibrated_full() {
         let cfg = test_cfg();
         for (gap, expected) in [(1., 177.), (1.5, 177.), (2.5, 128.5), (3.5, 80.), (4., 80.)] {
@@ -2599,9 +2507,6 @@ mod tests {
         assert_eq!(partial_charge_litres(200., 220., 1., &cfg), 200.);
     }
 
-    // ── apply_standby_decay tests ───────────────────────────────────────
-
-    // @lat: [[tests#DHW standby decay#No charge end time leaves state unchanged]]
     #[test]
     fn standby_decay_no_charge_end_time_is_noop() {
         let cfg = test_cfg();
@@ -2616,7 +2521,6 @@ mod tests {
         assert_eq!(s.charge_state, DhwChargeState::Full);
     }
 
-    // @lat: [[tests#DHW standby decay#Two hour decay cools top temperature and marks standby]]
     #[test]
     fn standby_decay_at_exact_two_hours_marks_standby() {
         let cfg = test_cfg();
@@ -2630,41 +2534,34 @@ mod tests {
         assert_eq!(s.charge_state, DhwChargeState::Standby);
     }
 
-    // @lat: [[tests#DHW standby decay#Cooling below reduced temperature marks standby]]
     #[test]
     fn standby_decay_below_reduced_t1_sets_standby() {
         let cfg = test_cfg();
         let mut s = test_state();
-        // Simulate charge ended long ago — T1 has decayed below reduced_t1 (42°C)
         s.charge_end_time = Some(Instant::now() - Duration::from_secs(3600 * 40));
         s.t1_at_charge_end = 50.0;
         s.charge_state = DhwChargeState::Full;
 
         apply_standby_decay(&mut s, &cfg);
 
-        // effective_t1 = 50 - 0.25 * 40 = 40.0, which is < reduced_t1(42)
         assert!(s.effective_t1 < cfg.reduced_t1);
         assert_eq!(s.charge_state, DhwChargeState::Standby);
     }
 
-    // @lat: [[tests#DHW standby decay#Short standby keeps full state]]
     #[test]
     fn standby_decay_under_2h_preserves_full_state() {
         let cfg = test_cfg();
         let mut s = test_state();
-        // Charge ended 1 hour ago, T1 still above reduced_t1
         s.charge_end_time = Some(Instant::now() - Duration::from_secs(3600));
         s.t1_at_charge_end = 50.0;
         s.charge_state = DhwChargeState::Full;
 
         apply_standby_decay(&mut s, &cfg);
 
-        // effective_t1 ≈ 49.75, still above reduced_t1(42) and under 2h
         assert!(s.effective_t1 > cfg.reduced_t1);
         assert_eq!(s.charge_state, DhwChargeState::Full);
     }
 
-    // @lat: [[tests#DHW standby decay#Decay never overwrites active charging states]]
     #[test]
     fn standby_decay_does_not_override_charging_state_after_two_hours() {
         let cfg = test_cfg();
@@ -2691,9 +2588,6 @@ mod tests {
         assert_eq!(s.charge_state, DhwChargeState::ChargingUniform);
     }
 
-    // ── Config and eBUS helper tests ─────────────────────────────────────
-
-    // @lat: [[tests#Config loading#Missing config file falls back to built in defaults]]
     #[test]
     fn missing_config_file_falls_back_to_built_in_defaults() {
         let missing = format!(
@@ -2710,7 +2604,6 @@ mod tests {
         assert_eq!(cfg.dhw.full_litres_max, 220.0);
     }
 
-    // @lat: [[tests#Config loading#Partial config uses serde defaults for sane bounds]]
     #[test]
     fn partial_config_uses_serde_defaults_for_sane_bounds() {
         let cfg = HubConfig::parse(
@@ -2732,7 +2625,6 @@ gap_dissolved = 2.0
         assert_eq!(cfg.dhw.full_litres_max, 220.0);
     }
 
-    // @lat: [[tests#Config loading#Invalid config falls back to built in defaults]]
     #[test]
     fn invalid_config_falls_back_to_built_in_defaults() {
         let path = format!(
@@ -2751,9 +2643,6 @@ gap_dissolved = 2.0
         assert_eq!(cfg.dhw.full_litres_max, 220.0);
     }
 
-    // ── Password resolution order ──────────────────────────────────────
-
-    // @lat: [[tests#Password resolution#Systemd credential is used when available]]
     #[test]
     fn systemd_credential_is_used_when_available() {
         with_env_var_removed("PGPASSWORD", || {
@@ -2773,7 +2662,6 @@ gap_dissolved = 2.0
         });
     }
 
-    // @lat: [[tests#Password resolution#Systemd credential takes precedence over PGPASSWORD]]
     #[test]
     fn systemd_credential_takes_precedence_over_pgpassword() {
         let dir = format!("/tmp/z2m-creds-priority-{}", std::process::id());
@@ -2789,7 +2677,6 @@ gap_dissolved = 2.0
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // @lat: [[tests#Password resolution#Connection string includes resolved password]]
     #[test]
     fn connection_string_includes_resolved_password() {
         with_env_var_removed("PGPASSWORD", || {
@@ -2812,7 +2699,6 @@ gap_dissolved = 2.0
         });
     }
 
-    // @lat: [[tests#Password resolution#Blank systemd credential falls back to PGPASSWORD]]
     #[test]
     fn blank_systemd_credential_falls_back_to_pgpassword() {
         let dir = format!("/tmp/z2m-creds-blank-{}", std::process::id());
@@ -2828,7 +2714,6 @@ gap_dissolved = 2.0
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // @lat: [[tests#Password resolution#Missing systemd credential file falls back to PGPASSWORD]]
     #[test]
     fn missing_systemd_credential_file_falls_back_to_pgpassword() {
         let dir = format!("/tmp/z2m-creds-missing-{}", std::process::id());
@@ -2849,7 +2734,6 @@ gap_dissolved = 2.0
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // @lat: [[tests#Password resolution#Connection string omits password when none resolved]]
     #[test]
     fn connection_string_omits_password_when_none_resolved() {
         with_env_var_removed("PGPASSWORD", || {
@@ -2864,7 +2748,6 @@ gap_dissolved = 2.0
         });
     }
 
-    // @lat: [[tests#eBUS interface#Status01 hwc suffix marks charging]]
     #[test]
     fn status01_hwc_suffix_marks_charging() {
         let status = "50.0;37.5;8.0;55.0;49.0;hwc";
@@ -2875,7 +2758,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#eBUS interface#Boost request is not delivered heat]]
     #[test]
     fn pump_off_does_not_indicate_a_charge() {
         let status = "50.0;36.0;8.0;55.0;49.0;off";
@@ -2886,7 +2768,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#eBUS interface#Unavailable circuit temperatures are not zero]]
     #[test]
     fn unavailable_circuit_temperatures_are_not_zero() {
         assert_eq!(circuit_temps("garbage"), (None, None));
@@ -2900,7 +2781,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#eBUS interface#eBUS command sends one newline-terminated request and trims the reply]]
     #[tokio::test]
     async fn ebusd_command_sends_one_newline_terminated_request_and_trims_the_reply() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -2912,7 +2792,6 @@ gap_dissolved = 2.0
         assert_eq!(raw, b"read -f -c 700 HwcStorageTemp\n");
     }
 
-    // @lat: [[tests#eBUS interface#eBUS command closes the write side before waiting for the reply]]
     #[tokio::test]
     async fn ebusd_command_closes_the_write_side_before_waiting_for_the_reply() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -2930,7 +2809,6 @@ gap_dissolved = 2.0
         assert_eq!(raw, b"read -f -c 700 HwcStorageTemp\n");
     }
 
-    // @lat: [[tests#eBUS interface#Storage helper rejects unusable readings]]
     #[tokio::test]
     async fn storage_helper_rejects_unusable_readings() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -2967,7 +2845,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#eBUS interface#Charging helper reads physical pump mode]]
     #[tokio::test]
     async fn charging_helper_reads_physical_pump_mode() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -3002,9 +2879,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // ── PostgreSQL write-row mapping ─────────────────────────────────
-
-    // @lat: [[tests#PostgreSQL interface#Write row maps all dhw columns from state]]
     #[test]
     fn dhw_write_row_maps_all_dhw_columns_from_state() {
         let mut s = test_state();
@@ -3032,7 +2906,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#PostgreSQL interface#Bottom zone hot threshold at thirty degrees]]
     #[test]
     fn bottom_zone_hot_threshold_at_thirty_degrees() {
         let mut s = test_state();
@@ -3047,7 +2920,6 @@ gap_dissolved = 2.0
         assert_eq!(dhw_write_row(&s).bottom_zone_hot, Some(false));
     }
 
-    // @lat: [[tests#PostgreSQL interface#Charge state strings match dhw schema values]]
     #[test]
     fn dhw_write_row_encodes_all_charge_states_correctly() {
         let mut s = test_state();
@@ -3064,7 +2936,6 @@ gap_dissolved = 2.0
         }
     }
 
-    // @lat: [[tests#PostgreSQL interface#Query fallback returns zero defaults on transport failure]]
     #[tokio::test]
     async fn query_fallback_returns_zero_defaults_on_transport_failure() {
         let pg = dead_pg_client().await;
@@ -3080,7 +2951,6 @@ gap_dissolved = 2.0
         assert_eq!(timestamp, "");
     }
 
-    // @lat: [[tests#PostgreSQL interface#Reconnecting reader returns zero defaults when connect fails]]
     #[tokio::test]
     async fn reconnecting_reader_returns_zero_defaults_when_connect_fails() {
         let pg = ReconnectingPg::new(unreachable_pg_config());
@@ -3093,7 +2963,6 @@ gap_dissolved = 2.0
         assert_eq!(timestamp, "");
     }
 
-    // @lat: [[tests#PostgreSQL interface#Reconnecting writer ignores connect failures before a session exists]]
     #[tokio::test]
     async fn reconnecting_writer_ignores_connect_failures_before_a_session_exists() {
         let pg = ReconnectingPg::new(unreachable_pg_config());
@@ -3102,60 +2971,40 @@ gap_dissolved = 2.0
         pg.write_dhw(&s).await;
     }
 
-    // @lat: [[tests#PostgreSQL interface#Write failure does not stop the caller]]
     #[tokio::test]
     async fn write_failure_does_not_stop_the_caller() {
-        // Dead PG client — connection has been dropped, every query fails
         let pg = dead_pg_client().await;
         let s = test_state();
 
-        // This must return normally — not panic, not propagate an error
         write_dhw_to_pg(pg.as_ref(), &s).await;
     }
 
-    // @lat: [[tests#PostgreSQL interface#Write to unreachable server does not stop the caller]]
     #[tokio::test]
     async fn write_to_unreachable_server_does_not_stop_the_caller() {
-        // Dead PG client — simulates unreachable server
         let pg = dead_pg_client().await;
         let s = test_state();
 
-        // This must return normally despite the transport error
         write_dhw_to_pg(pg.as_ref(), &s).await;
     }
 
-    // ── Autoload bounds logic (pre-migration regression) ────────────
-
-    // @lat: [[tests#DHW autoload#Autoload applies max of config and recommended when in sane range]]
     #[test]
     fn autoload_applies_max_when_in_sane_range() {
-        // recommended > current → upgrade
         assert_eq!(apply_autoload(150.0, 177.0, 100.0, 250.0), Some(177.0));
-        // recommended < current → keep current
         assert_eq!(apply_autoload(177.0, 150.0, 100.0, 250.0), Some(177.0));
-        // recommended == current → no change
         assert_eq!(apply_autoload(177.0, 177.0, 100.0, 250.0), Some(177.0));
     }
 
-    // @lat: [[tests#DHW autoload#Autoload rejects values outside sane bounds]]
     #[test]
     fn autoload_rejects_outside_sane_bounds() {
-        // Too high
         assert_eq!(apply_autoload(177.0, 300.0, 100.0, 250.0), None);
-        // Too low
         assert_eq!(apply_autoload(177.0, 50.0, 100.0, 250.0), None);
     }
 
-    // @lat: [[tests#DHW autoload#Autoload accepts values at exact boundaries]]
     #[test]
     fn autoload_accepts_at_exact_boundaries() {
-        // At min boundary
         assert_eq!(apply_autoload(80.0, 100.0, 100.0, 250.0), Some(100.0));
-        // At max boundary
         assert_eq!(apply_autoload(177.0, 250.0, 100.0, 250.0), Some(250.0));
     }
-
-    // ── Volume-at-reset reconstruction (pre-migration regression) ───
 
     fn sample(time: chrono::DateTime<Utc>, volume: f64, t1: f64) -> MeterSample {
         MeterSample {
@@ -3166,7 +3015,6 @@ gap_dissolved = 2.0
         }
     }
 
-    // @lat: [[tests#DHW loop orchestration#Household draw acceptance]]
     #[tokio::test]
     async fn small_draw_during_charge_and_bus_dropout_reaches_the_phone_once() {
         let app = test_app_state(dead_test_pg());
@@ -3196,11 +3044,11 @@ gap_dissolved = 2.0
         assert!(s.quantity.litres().is_none());
         tick(&mut s, 30, 1000., 360., Active, Some(46.));
         assert!(tick(&mut s, 40, 1000., 360., Idle, Some(46.)));
-        assert_eq!(s.quantity.litres(), Some(218.)); // charge end doesn't erase draws
+        assert_eq!(s.quantity.litres(), Some(218.));
         for sec in [50, 60, 70, 80] {
             assert!(tick(&mut s, sec, 1000., 360., Unknown, None));
         }
-        assert!(!tick(&mut s, 80, 1000., 360., Unknown, None)); // same source row
+        assert!(!tick(&mut s, 80, 1000., 360., Unknown, None));
         assert_eq!(dhw_write_row(&s).hwc_storage, None);
         drop(s);
         let Json(view) = api_hot_water(State(app.clone())).await;
@@ -3208,9 +3056,9 @@ gap_dissolved = 2.0
         assert_eq!(view["charge_state"], "unknown");
         assert!(view["hwc_storage"].is_null());
         let mut s = app.dhw_state.lock().await;
-        assert!(tick(&mut s, 90, 1010., 0., Idle, Some(43.5))); // meter catches up; draw ends
+        assert!(tick(&mut s, 90, 1010., 0., Idle, Some(43.5)));
         assert_eq!(dhw_write_row(&s).remaining_litres, 214.);
-        assert!(!tick(&mut s, 100, 1010., 0., Idle, Some(43.5))); // idle isn't a new checkpoint
+        assert!(!tick(&mut s, 100, 1010., 0., Idle, Some(43.5)));
         drop(s);
         let Json(view) = api_hot_water(State(app)).await;
         assert_eq!(view["remaining_litres"], 214.);
@@ -3240,12 +3088,12 @@ gap_dissolved = 2.0
         tick(&mut s, 0, 0., ChargeStatus::Idle);
         tick(&mut s, 10, 0., ChargeStatus::Active);
         assert!(tick(&mut s, 20, 360., ChargeStatus::Active));
-        assert_eq!(s.quantity.litres(), Some(119.)); // catches charging-only debit mutation
+        assert_eq!(s.quantity.litres(), Some(119.));
         let window = [m(20, 360.), m(30, 360.), m(40, 0.)];
         assert!(advance_intermediate_rows(&mut s, &cfg, &window));
         tick(&mut s, 40, 0., ChargeStatus::Active);
         tick(&mut s, 50, 0., ChargeStatus::Idle);
-        assert_eq!(s.quantity.litres(), Some(118.)); // a dissolved gap cannot erase the draw
+        assert_eq!(s.quantity.litres(), Some(118.));
     }
 
     #[test]
@@ -3274,7 +3122,6 @@ gap_dissolved = 2.0
                 assert_eq!(s.quantity.litres(), Some(120.));
             }
         }
-        // Exactly three minutes since i=4 was allowed; now a longer unobserved interval.
         for i in 23..=42 {
             let time = start + chrono::TimeDelta::seconds(i * 10);
             apply_dhw_sample(
@@ -3290,7 +3137,6 @@ gap_dissolved = 2.0
     }
 
     #[test]
-    // @lat: [[tests#DHW charge completion]]
     fn partial_end_with_meter_step_and_cool_crossover_cannot_invent_a_refill() {
         let cfg = test_cfg();
         for (t1, lower, step) in [(46., 42., 20.), (35., 35., 0.)] {
@@ -3316,7 +3162,6 @@ gap_dissolved = 2.0
         }
     }
 
-    // @lat: [[tests#DHW loop orchestration#Meter and temperature discontinuities invalidate the estimate]]
     #[test]
     fn invalid_or_discontinuous_inputs_never_resume_the_old_point() {
         let cfg = test_cfg();
@@ -3375,7 +3220,6 @@ gap_dissolved = 2.0
         }
     }
 
-    // @lat: [[tests#DHW loop orchestration#An invalidation survives a failed write]]
     #[tokio::test]
     async fn failed_invalidation_is_retried_even_without_telemetry() {
         let mut s = test_state();
@@ -3415,7 +3259,6 @@ gap_dissolved = 2.0
         ));
     }
 
-    // @lat: [[tests#Heating proxy#Heating proxy passes success JSON through unchanged]]
     #[test]
     fn heating_proxy_passes_success_json_through_unchanged() {
         let payload = serde_json::json!({"ok": true, "mode": "away"});
@@ -3425,7 +3268,6 @@ gap_dissolved = 2.0
         assert_eq!(relayed, payload);
     }
 
-    // @lat: [[tests#Heating proxy#Heating mode style errors include ok false]]
     #[test]
     fn heating_proxy_mode_errors_include_ok_false() {
         let relayed = heating_proxy_json(Err("transport failed".to_string()), true);
@@ -3436,7 +3278,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#Heating proxy#Heating status style errors omit ok false]]
     #[test]
     fn heating_proxy_status_errors_omit_ok_false() {
         let relayed = heating_proxy_json(Err("bad json".to_string()), false);
@@ -3444,7 +3285,6 @@ gap_dissolved = 2.0
         assert_eq!(relayed, serde_json::json!({"error": "bad json"}));
     }
 
-    // @lat: [[tests#Heating proxy#Heating status calls upstream status with GET]]
     #[tokio::test]
     async fn heating_status_calls_upstream_status_with_get() {
         let _guard = heating_test_lock().lock().await;
@@ -3464,7 +3304,6 @@ gap_dissolved = 2.0
         let _ = server.await;
     }
 
-    // @lat: [[tests#Heating proxy#Heating status invalid JSON keeps status error shape]]
     #[tokio::test]
     async fn heating_status_invalid_json_keeps_status_error_shape() {
         let _guard = heating_test_lock().lock().await;
@@ -3508,7 +3347,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#Heating proxy#Explicit heating actions only]]
     #[tokio::test]
     async fn heating_actions_call_only_trial_endpoints() {
         let _guard = heating_test_lock().lock().await;
@@ -3569,7 +3407,6 @@ gap_dissolved = 2.0
         let _ = server.await;
     }
 
-    // @lat: [[tests#Heating proxy#Unconfirmed actions report failure]]
     #[tokio::test]
     async fn heating_handback_invalid_json_is_not_success() {
         let _guard = heating_test_lock().lock().await;
@@ -3588,9 +3425,6 @@ gap_dissolved = 2.0
         let _ = server.await;
     }
 
-    // ── HTTP handler tests ───────────────────────────────────────────────
-
-    // @lat: [[tests#HTTP API#Light toggle uses cached ON state to send OFF]]
     #[tokio::test]
     async fn light_toggle_uses_cached_on_state_to_send_off() {
         let state = test_app_state(dead_test_pg());
@@ -3615,7 +3449,6 @@ gap_dissolved = 2.0
         assert_eq!(msg.payload, serde_json::json!({"state": "OFF"}));
     }
 
-    // @lat: [[tests#HTTP API#Light toggle assumes OFF when cache is missing]]
     #[tokio::test]
     async fn light_toggle_assumes_off_when_cache_is_missing() {
         let state = test_app_state(dead_test_pg());
@@ -3636,7 +3469,6 @@ gap_dissolved = 2.0
         assert_eq!(msg.payload, serde_json::json!({"state": "ON"}));
     }
 
-    // @lat: [[tests#HTTP API#Light toggle treats malformed cached state as OFF]]
     #[tokio::test]
     async fn light_toggle_treats_malformed_cached_state_as_off() {
         let state = test_app_state(dead_test_pg());
@@ -3661,7 +3493,6 @@ gap_dissolved = 2.0
         assert_eq!(msg.payload, serde_json::json!({"state": "ON"}));
     }
 
-    // @lat: [[tests#HTTP API#Unknown light commands fail without publishing Zigbee traffic]]
     #[tokio::test]
     async fn unknown_light_commands_fail_without_publishing() {
         let state = test_app_state(dead_test_pg());
@@ -3700,7 +3531,6 @@ gap_dissolved = 2.0
         assert!(cmd_rx.try_recv().is_err());
     }
 
-    // @lat: [[tests#HTTP API#Light on and off publish the requested state for known lights]]
     #[tokio::test]
     async fn light_on_and_off_publish_requested_state_for_known_lights() {
         let state = test_app_state(dead_test_pg());
@@ -3739,7 +3569,6 @@ gap_dissolved = 2.0
         assert!(cmd_rx.try_recv().is_err());
     }
 
-    // @lat: [[tests#HTTP API#Lights state reports missing cache entries as off]]
     #[tokio::test]
     async fn lights_state_reports_missing_cache_entries_as_off() {
         let state = test_app_state(dead_test_pg());
@@ -3759,7 +3588,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#HTTP API#Lights state treats malformed cached state as off]]
     #[tokio::test]
     async fn lights_state_treats_malformed_cached_state_as_off() {
         let state = test_app_state(dead_test_pg());
@@ -3783,7 +3611,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#HTTP API#Hot water endpoint returns the current DHW snapshot]]
     #[tokio::test]
     async fn hot_water_endpoint_returns_the_current_dhw_snapshot() {
         let state = test_app_state(dead_test_pg());
@@ -3814,7 +3641,6 @@ gap_dissolved = 2.0
         assert_eq!(resp["timestamp"], serde_json::json!("2026-04-23T08:30:00Z"));
     }
 
-    // @lat: [[tests#HTTP API#Hot water endpoint marks Multical-backed values unknown when telemetry is stale]]
     #[tokio::test]
     async fn hot_water_endpoint_marks_multical_values_unknown_when_telemetry_is_stale() {
         let state = test_app_state(dead_test_pg());
@@ -3885,7 +3711,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#HTTP API#DHW boost returns ok true only for done]]
     #[tokio::test]
     async fn dhw_boost_returns_ok_true_only_for_done() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -3908,7 +3733,6 @@ gap_dissolved = 2.0
         let _ = ebusd.await;
     }
 
-    // @lat: [[tests#HTTP API#DHW boost unexpected replies include ok false and the reply text]]
     #[tokio::test]
     async fn dhw_boost_unexpected_replies_include_ok_false_and_reply_text() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -3931,7 +3755,6 @@ gap_dissolved = 2.0
         let _ = ebusd.await;
     }
 
-    // @lat: [[tests#HTTP API#DHW boost transport failures include ok false and error text]]
     #[tokio::test]
     async fn dhw_boost_transport_failures_include_ok_false_and_error_text() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -3943,7 +3766,6 @@ gap_dissolved = 2.0
         assert!(resp["error"].as_str().is_some_and(|s| !s.is_empty()));
     }
 
-    // @lat: [[tests#HTTP API#DHW status combines ebusd and database readings into one snapshot]]
     #[tokio::test]
     async fn dhw_status_combines_ebusd_and_db_readings_into_one_snapshot() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -3995,7 +3817,6 @@ gap_dissolved = 2.0
         let _ = ebusd.await;
     }
 
-    // @lat: [[tests#HTTP API#DHW status falls back to safe defaults when upstream reads fail]]
     #[tokio::test]
     async fn dhw_status_falls_back_to_safe_defaults_when_upstream_reads_fail() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -4019,7 +3840,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#HTTP API#DHW status malformed numeric replies default only the affected fields]]
     #[tokio::test]
     async fn dhw_status_malformed_numeric_replies_default_only_the_affected_fields() {
         let _guard = dhw_http_test_lock().lock().await;
@@ -4071,15 +3891,11 @@ gap_dissolved = 2.0
         let _ = ebusd.await;
     }
 
-    // ── Motion automation tests ─────────────────────────────────────────
-
-    // @lat: [[tests#Zigbee stream recovery#Quiet and stalled connected peers]]
     #[tokio::test]
     async fn quiet_z2m_session_probes_and_reconnects_only_without_fresh_events() {
         use tokio::net::{TcpListener, TcpStream};
         use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
-        // Use real loopback I/O but advance only the session deadlines in virtual time.
         async fn elapse(duration: Duration) {
             tokio::time::pause();
             tokio::time::advance(duration).await;
@@ -4094,7 +3910,6 @@ gap_dissolved = 2.0
             let frame = peer.next().await.unwrap().unwrap().into_text().unwrap();
             serde_json::from_str::<Z2mMessage>(&frame).unwrap().topic
         }
-        // Pong orders all preceding frames before the next clock advance.
         async fn sync_peer(peer: &mut WebSocketStream<TcpStream>) {
             peer.send(Message::Ping(vec![1].into())).await.unwrap();
             assert!(matches!(peer.next().await, Some(Ok(Message::Pong(_)))));
@@ -4108,7 +3923,6 @@ gap_dissolved = 2.0
             z2m_connection_loop(&url, test_automation_state(), tx, cache).await;
         });
 
-        // Timeouts around I/O run on real time (not across virtual clock jumps).
         let bound = Duration::from_secs(2);
         let mut peer = tokio::time::timeout(bound, accept(&listener))
             .await
@@ -4126,7 +3940,6 @@ gap_dissolved = 2.0
             .await
             .unwrap();
         elapse(Duration::from_secs(15)).await;
-        // A stale original deadline would send a probe before this Pong.
         tokio::time::timeout(bound, sync_peer(&mut peer))
             .await
             .unwrap();
@@ -4154,7 +3967,6 @@ gap_dissolved = 2.0
                 .unwrap(),
             "bridge/request/health_check"
         );
-        // No bridge events, despite a connected peer and working control frames.
         peer.send(Message::text("malformed")).await.unwrap();
         peer.send(Message::text(
             r#"{"topic":"bridge/request/health_check","payload":{}}"#,
@@ -4192,7 +4004,6 @@ gap_dissolved = 2.0
         controller.abort();
     }
 
-    // @lat: [[tests#HTTP API#Retained slashless Zigbee topics are cached for dashboard decisions]]
     #[tokio::test]
     async fn slashless_non_bridge_topics_are_cached_for_dashboard_decisions() {
         let state = test_automation_state();
@@ -4214,7 +4025,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#HTTP API#Bridge and nested Zigbee topics are not cached as device state]]
     #[tokio::test]
     async fn bridge_and_nested_topics_are_not_cached_as_device_state() {
         let state = test_automation_state();
@@ -4242,7 +4052,6 @@ gap_dissolved = 2.0
         assert!(zs.is_empty());
     }
 
-    // @lat: [[tests#HTTP API#Retained slashless Zigbee topics overwrite older cached state]]
     #[tokio::test]
     async fn slashless_non_bridge_topics_overwrite_older_cached_state() {
         let state = test_automation_state();
@@ -4271,7 +4080,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#HTTP API#Malformed Zigbee JSON leaves cached state unchanged]]
     #[tokio::test]
     async fn malformed_zigbee_json_leaves_cached_state_unchanged() {
         let state = test_automation_state();
@@ -4302,7 +4110,6 @@ gap_dissolved = 2.0
         assert!(s.illuminance.is_empty());
     }
 
-    // @lat: [[tests#Motion lighting automation#Dark motion turns on both motion lights and arms the timer]]
     #[tokio::test]
     async fn dark_motion_turns_on_both_motion_lights_and_arms_timer() {
         let state = test_automation_state();
@@ -4337,7 +4144,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#Motion lighting automation#Motion at the darkness threshold still triggers the lights]]
     #[tokio::test]
     async fn motion_at_darkness_threshold_still_triggers_lights() {
         let state = test_automation_state();
@@ -4367,7 +4173,6 @@ gap_dissolved = 2.0
         assert_eq!(s.illuminance.get("landing_motion"), Some(&15.0));
     }
 
-    // @lat: [[tests#Motion lighting automation#Motion during an active timer refreshes the deadline]]
     #[tokio::test]
     async fn active_timer_motion_refreshes_the_deadline_without_duplicate_on_commands() {
         let state = test_automation_state();
@@ -4395,7 +4200,6 @@ gap_dissolved = 2.0
         assert!(refreshed_deadline > previous_deadline);
     }
 
-    // @lat: [[tests#Motion lighting automation#Bright motion only refreshes cached lux and does not switch lights]]
     #[tokio::test]
     async fn bright_motion_only_refreshes_cached_lux_and_does_not_switch_lights() {
         let state = test_automation_state();
@@ -4417,7 +4221,6 @@ gap_dissolved = 2.0
         assert_eq!(s.illuminance.get("landing_motion"), Some(&30.0));
     }
 
-    // @lat: [[tests#Motion lighting automation#Occupancy false refreshes cached lux without switching lights]]
     #[tokio::test]
     async fn occupancy_false_refreshes_cached_lux_without_switching_lights() {
         let state = test_automation_state();
@@ -4446,7 +4249,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#Motion lighting automation#Illuminance-only reports refresh lux without switching lights]]
     #[tokio::test]
     async fn illuminance_only_reports_refresh_lux_without_switching_lights() {
         let state = test_automation_state();
@@ -4475,7 +4277,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#Motion lighting automation#Non boolean occupancy refreshes lux without switching lights]]
     #[tokio::test]
     async fn non_boolean_occupancy_refreshes_lux_without_switching_lights() {
         let state = test_automation_state();
@@ -4504,7 +4305,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#Motion lighting automation#Active timer motion keeps the pre light lux sample]]
     #[tokio::test]
     async fn active_timer_motion_keeps_the_pre_light_lux_sample() {
         let state = test_automation_state();
@@ -4531,7 +4331,6 @@ gap_dissolved = 2.0
         assert_eq!(s.illuminance.get("landing_motion"), Some(&9.0));
     }
 
-    // @lat: [[tests#Motion lighting automation#Manual off cancels the timer and suppresses retriggering]]
     #[tokio::test]
     async fn manual_off_cancels_timer_and_suppresses_retriggering() {
         let state = test_automation_state();
@@ -4556,7 +4355,6 @@ gap_dissolved = 2.0
         assert!(s.suppressed_until.is_some());
     }
 
-    // @lat: [[tests#Motion lighting automation#Early OFF after automation ON is ignored and retried]]
     #[tokio::test]
     async fn early_off_after_automation_on_is_ignored_and_retried() {
         let state = test_automation_state();
@@ -4590,7 +4388,6 @@ gap_dissolved = 2.0
         assert!(s.suppressed_until.is_none());
     }
 
-    // @lat: [[tests#Motion lighting automation#Motion light off while timer is idle does not suppress automation]]
     #[tokio::test]
     async fn motion_light_off_while_timer_is_idle_does_not_suppress_automation() {
         let state = test_automation_state();
@@ -4616,7 +4413,6 @@ gap_dissolved = 2.0
         assert_eq!(zs.get("hall"), Some(&serde_json::json!({"state": "OFF"})));
     }
 
-    // @lat: [[tests#Motion lighting automation#Non motion light off does not suppress automation]]
     #[tokio::test]
     async fn non_motion_light_off_does_not_suppress_automation() {
         let state = test_automation_state();
@@ -4650,7 +4446,6 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#Motion lighting automation#Motion light ON does not suppress automation]]
     #[tokio::test]
     async fn motion_light_on_does_not_suppress_automation() {
         let state = test_automation_state();
@@ -4681,7 +4476,6 @@ gap_dissolved = 2.0
         assert_eq!(zs.get("hall"), Some(&serde_json::json!({"state": "ON"})));
     }
 
-    // @lat: [[tests#Motion lighting automation#Active suppression blocks dark motion retriggering]]
     #[tokio::test]
     async fn active_suppression_blocks_dark_motion_retriggering() {
         let state = test_automation_state();
@@ -4707,7 +4501,6 @@ gap_dissolved = 2.0
         assert!(s.lights_off_at.is_none());
     }
 
-    // @lat: [[tests#Motion lighting automation#Expired suppression is cleared before a fresh dark motion trigger]]
     #[tokio::test]
     async fn expired_suppression_is_cleared_before_fresh_dark_motion_trigger() {
         let state = test_automation_state();
@@ -4740,7 +4533,6 @@ gap_dissolved = 2.0
         assert!(s.lights_off_at.is_some());
     }
 
-    // @lat: [[tests#Motion lighting automation#Timer expiry at the exact deadline turns both lights off once]]
     #[tokio::test(start_paused = true)]
     async fn timer_expiry_at_the_exact_deadline_turns_both_lights_off_once() {
         let state = test_automation_state();
@@ -4774,7 +4566,6 @@ gap_dissolved = 2.0
         let _ = timer_task.await;
     }
 
-    // @lat: [[tests#Motion lighting automation#Idle timer loop publishes nothing]]
     #[tokio::test(start_paused = true)]
     async fn idle_timer_loop_publishes_nothing() {
         let state = test_automation_state();
@@ -4795,7 +4586,6 @@ gap_dissolved = 2.0
         let _ = timer_task.await;
     }
 
-    // @lat: [[tests#Motion lighting automation#Timer expiry off does not create manual suppression]]
     #[tokio::test(start_paused = true)]
     async fn timer_expiry_off_does_not_create_manual_suppression() {
         let state = test_automation_state();
@@ -4843,24 +4633,20 @@ gap_dissolved = 2.0
         let _ = timer_task.await;
     }
 
-    // ── Property tests ──────────────────────────────────────────────────
-
     mod prop {
         use super::*;
         use proptest::prelude::*;
 
-        /// Config strategy with sane ranges
         fn arb_cfg() -> impl Strategy<Value = DhwConfig> {
             (
-                100.0..300.0_f64, // full_litres
-                0.1..1.0_f64,     // t1_decay_rate
-                35.0..45.0_f64,   // reduced_t1
-                2.0..10.0_f64,    // hwc_crash_threshold
-                50.0..200.0_f64,  // vol_above_hwc
-                50.0..200.0_f64,  // draw_flow_min
+                100.0..300.0_f64,
+                0.1..1.0_f64,
+                35.0..45.0_f64,
+                2.0..10.0_f64,
+                50.0..200.0_f64,
+                50.0..200.0_f64,
             )
                 .prop_flat_map(|(full, decay, reduced, crash, vol, flow)| {
-                    // gap_dissolved must be < gap_sharp
                     (0.5..5.0_f64).prop_flat_map(move |gap_d| {
                         ((gap_d + 0.1)..10.0_f64).prop_map(move |gap_s| DhwConfig {
                             full_litres: full,
@@ -4879,8 +4665,6 @@ gap_dissolved = 2.0
         }
 
         proptest! {
-            /// Remaining is always bounded in [0, full_litres] after no-crossover charge
-            // @lat: [[tests#DHW no crossover#Remaining stays within zero and full capacity]]
             #[test]
             fn no_crossover_remaining_bounded(
                 cfg in arb_cfg(),
@@ -4892,9 +4676,6 @@ gap_dissolved = 2.0
                 prop_assert!((0.0..=cfg.full_litres).contains(&after));
             }
 
-            /// Monotonicity: increasing gap should never increase remaining
-            /// (for same prior state and config)
-            // @lat: [[tests#DHW no crossover#Larger temperature gaps never increase remaining litres]]
             #[test]
             fn no_crossover_monotonic_in_gap(
                 cfg in arb_cfg(),
@@ -4902,10 +4683,9 @@ gap_dissolved = 2.0
                 t1_base in 35.0..55.0_f64,
                 hwc_hi in 30.0..50.0_f64,
             ) {
-                // Two gaps: small gap (hwc close to t1) and large gap (hwc further from t1)
-                let hwc_lo = hwc_hi - 2.0; // larger gap
+                let hwc_lo = hwc_hi - 2.0;
                 if hwc_lo < 0.0 || hwc_hi >= t1_base {
-                    return Ok(());  // skip degenerate cases
+                    return Ok(());
                 }
 
                 let prior=prior_remaining.min(cfg.full_litres);
@@ -4913,8 +4693,6 @@ gap_dissolved = 2.0
                     >= partial_charge_litres(prior,cfg.full_litres,t1_base-hwc_lo,&cfg));
             }
 
-            /// Autoload result is always >= current (capacity can only increase)
-            // @lat: [[tests#DHW autoload#Autoload never decreases current capacity]]
             #[test]
             fn autoload_never_decreases_current(
                 current in 50.0..300.0_f64,
@@ -4929,8 +4707,6 @@ gap_dissolved = 2.0
                 }
             }
 
-            /// Standby decay: effective_t1 never increases with time
-            // @lat: [[tests#DHW standby decay#Effective top temperature never rises during standby]]
             #[test]
             fn standby_decay_t1_never_increases(
                 cfg in arb_cfg(),
@@ -4960,9 +4736,6 @@ gap_dissolved = 2.0
         }
     }
 
-    // ── Real PostgreSQL integration tests ─────────────────────────────
-    //
-    // Never load the service config or credentials for integration tests.
     async fn real_pg_client() -> tokio_postgres::Client {
         let config: tokio_postgres::Config = std::env::var("Z2M_TEST_PG_URL")
             .expect("set Z2M_TEST_PG_URL for a seeded disposable TimescaleDB on 127.0.0.1")
@@ -4981,8 +4754,6 @@ gap_dissolved = 2.0
         client
     }
 
-    // Keep the real poll and row decoder on one connection so the TEMP table
-    // shadows the fixture's seeded multical table without changing it.
     #[async_trait]
     impl PgAccess for tokio_postgres::Transaction<'_> {
         async fn query_f64(&self, query: &str) -> (f64, String) {
@@ -4993,7 +4764,6 @@ gap_dissolved = 2.0
         }
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#NULL invalidation uses the existing hypertable]]
     #[tokio::test]
     #[ignore]
     async fn pg_invalidation_marker_is_authoritative_on_hypertable() {
@@ -5021,7 +4791,6 @@ gap_dissolved = 2.0
         pg.rollback().await.unwrap();
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#Newest meter row distinguishes missing volume from zero]]
     #[tokio::test]
     #[ignore]
     async fn pg_meter_null_zero_and_conversion_failure() {
@@ -5050,7 +4819,6 @@ gap_dissolved = 2.0
         pg.rollback().await.unwrap();
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#Dated restart gap replays]]
     #[tokio::test]
     #[ignore]
     async fn pg_november_restart_supports_a_range_but_never_a_point() {
@@ -5109,7 +4877,6 @@ gap_dissolved = 2.0
                 ChargeStatus::Idle,
                 Some(StorageTemp(41.5))
             ));
-            // This is a time-shifted API fixture; restart_range already checked the dated sample.
             s.last_sample = Some(MeterSample {
                 time: Utc::now(),
                 ..meter
@@ -5122,7 +4889,6 @@ gap_dissolved = 2.0
             serde_json::json!({"min": 147.0, "max": 157.0})
         );
 
-        // Reject missing coverage, reset/advance, and reheat separately.
         for bad_sample_sql in [
             "DELETE FROM multical WHERE time = '2026-11-28 18:23:50+00'",
             "UPDATE multical SET dhw_volume_v1 = 0 WHERE time = '2026-11-28 18:23:50+00'",
@@ -5138,7 +4904,6 @@ gap_dissolved = 2.0
             pg.batch_execute("ROLLBACK TO fixture; RELEASE fixture").await.unwrap();
         }
 
-        // The same evidence can't revive an older point after a NULL marker.
         pg.batch_execute(
             "INSERT INTO dhw (time, charge_state) VALUES ('2026-11-28 18:23:55+00', 'unknown')",
         )
@@ -5148,7 +4913,6 @@ gap_dissolved = 2.0
         pg.rollback().await.unwrap();
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#Dated restart gap replays]]
     #[tokio::test]
     #[ignore]
     async fn pg_june_restart_stays_unknown_until_a_new_verified_full_charge() {
@@ -5239,7 +5003,6 @@ gap_dissolved = 2.0
         pg.rollback().await.unwrap();
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#Latest hot outlet temperature must be usable]]
     #[tokio::test]
     #[ignore]
     async fn pg_latest_hot_outlet_temperature_must_be_usable() {
@@ -5278,7 +5041,6 @@ gap_dissolved = 2.0
         pg.rollback().await.unwrap();
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#Row decoding returns f64 and timestamp string]]
     #[tokio::test]
     #[ignore]
     async fn pg_row_decoding_returns_f64_and_timestamp() {
@@ -5291,9 +5053,6 @@ gap_dissolved = 2.0
             &[],
         )
         .await;
-        // If there's recent data, value should be a plausible temperature
-        // and timestamp should be a non-empty RFC3339 string.
-        // If no data in the last hour, both default to zero — still valid.
         assert!(
             value >= 0.0,
             "temperature must be non-negative, got {value}"
@@ -5304,7 +5063,6 @@ gap_dissolved = 2.0
         }
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#INSERT includes explicit time column]]
     #[tokio::test]
     #[ignore]
     async fn pg_insert_includes_explicit_time_column() {
@@ -5312,10 +5070,9 @@ gap_dissolved = 2.0
         let tx = pg.transaction().await.expect("start transaction");
 
         let mut s = test_state();
-        s.test_litres(111.111); // distinctive value to find our row inside this transaction
+        s.test_litres(111.111);
         write_dhw_to_pg(&tx, &s).await;
 
-        // Find our specific row by its distinctive remaining value
         let row = tx
             .query_one(
                 "SELECT time FROM dhw \
@@ -5336,7 +5093,6 @@ gap_dissolved = 2.0
         tx.rollback().await.expect("rollback transaction");
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#INSERT column types match dhw table schema]]
     #[tokio::test]
     #[ignore]
     async fn pg_insert_column_types_match_schema() {
@@ -5344,10 +5100,9 @@ gap_dissolved = 2.0
         let tx = pg.transaction().await.expect("start transaction");
 
         let mut s = test_state();
-        s.test_litres(122.222); // distinctive value to find our row inside this transaction
+        s.test_litres(122.222);
         write_dhw_to_pg(&tx, &s).await;
 
-        // Find our specific row by its distinctive remaining value
         let row = tx
             .query_one(
                 "SELECT time, remaining_litres, model_version, t1, hwc_storage, \
@@ -5359,7 +5114,6 @@ gap_dissolved = 2.0
             .await
             .expect("read back all columns");
 
-        // Type assertions — these will panic if the column type doesn't match
         let _time: chrono::DateTime<chrono::Utc> = row.get(0);
         let remaining: f64 = row.get(1);
         let model_version: i32 = row.get(2);
@@ -5382,14 +5136,12 @@ gap_dissolved = 2.0
         tx.rollback().await.expect("rollback transaction");
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#Consecutive writes produce distinct rows]]
     #[tokio::test]
     #[ignore]
     async fn pg_consecutive_writes_produce_distinct_rows() {
         let mut pg = real_pg_client().await;
         let tx = pg.transaction().await.expect("start transaction");
 
-        // Use distinctive values that no other test uses
         let mut s1 = test_state();
         s1.test_litres(133.331);
         write_dhw_to_pg(&tx, &s1).await;
@@ -5398,7 +5150,6 @@ gap_dissolved = 2.0
         s2.test_litres(133.332);
         write_dhw_to_pg(&tx, &s2).await;
 
-        // Find both rows by their distinctive values
         let rows = tx
             .query(
                 "SELECT time, remaining_litres FROM dhw \
@@ -5422,14 +5173,12 @@ gap_dissolved = 2.0
         tx.rollback().await.expect("rollback transaction");
     }
 
-    // @lat: [[tests#Real PostgreSQL integration#End-to-end read and write against seeded tables]]
     #[tokio::test]
     #[ignore]
     async fn pg_end_to_end_seeded_integration() {
         let mut pg = real_pg_client().await;
         let tx = pg.transaction().await.expect("start transaction");
 
-        // Verify we can read from all three tables the service depends on
         let multical = query_pg_f64(
             &tx,
             "SELECT dhw_volume_v1, time FROM multical \
@@ -5463,7 +5212,6 @@ gap_dissolved = 2.0
             "recommended_full_litres must be non-negative"
         );
 
-        // Write and read back — round-trip verification
         let mut s = test_state();
         s.test_litres(123.456);
         write_dhw_to_pg(&tx, &s).await;

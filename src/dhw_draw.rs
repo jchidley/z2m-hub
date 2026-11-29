@@ -1,16 +1,3 @@
-//! Running balance from one known litre estimate. The two meter channels measure
-//! the *same* water. Use the ending flow (L/h) over each elapsed source interval;
-//! the register is a cross-check, not another debit. Since the position within
-//! the 10 L register step at either endpoint is unknown, total measured draw
-//! can be one step either side of the register advance since the anchor.
-//!
-//! Keep just the signed difference (debited draw minus register advance).
-//! Choose the flow debit nearest to the observed flow integral that leaves this
-//! difference in [-10, 10]. This lets small draws precede a pulse, and forces
-//! a debit when repeated pulses show that flow snapshots missed a draw. No
-//! correction credits water back. Temperature and external caps change only
-//! usable litres, not this meter accounting.
-
 use crate::{dhw_gap::MeterSample, DhwConfig};
 
 const STEP_L: f64 = 10.0;
@@ -53,7 +40,6 @@ impl Balance {
         self.litres
     }
 
-    // A witnessed partial recharge changes useful heat, not the meter's step phase.
     pub(super) fn credit_charge(&mut self, litres: f64) {
         self.litres = self.litres.max(litres);
     }
@@ -82,11 +68,9 @@ impl Balance {
         {
             return false;
         }
-        // follows() validated both rows, including monotonic time and volume.
         let (volume, t1, flow) = sample.inputs().unwrap();
         let (last_volume, last_t1, last_flow) = self.sample.inputs().unwrap();
         if sample.time == self.sample.time {
-            // Same register but revised flow/temperature is not a replay.
             return t1 == last_t1 && flow == last_flow;
         }
 
@@ -95,8 +79,6 @@ impl Balance {
         let behind = (volume - last_volume) - self.difference;
         let pulse = volume - last_volume;
         self.flow_since_pulse |= flow > 0.;
-        // With no sampled flow at all since the last pulse, the register is our
-        // only measurement. Otherwise it reconciles, not replaces, observed flow.
         let measured = if pulse > 0. && !self.flow_since_pulse {
             pulse
         } else {
@@ -109,9 +91,6 @@ impl Balance {
         self.difference = (debit - behind).clamp(-STEP_L, STEP_L);
         self.litres = (self.litres - debit).max(0.0);
 
-        // The flow threshold gates temperature evidence, never measured volume.
-        // Use the hotter of the last idle and first drawing readings at onset:
-        // the first flowing row may already show the thermocline passing.
         if flow > cfg.draw_flow_min {
             let start = self.draw.get_or_insert_with(|| DrawStart {
                 outlet: last_t1.max(t1),
@@ -127,8 +106,6 @@ impl Balance {
                 }
             }
             let drop = start.outlet - t1;
-            // Require two consecutive drawing samples for the absolute cutoff;
-            // a lone cool reading at startup/idle isn't a sustained cold outlet.
             if drop > 1.5 || (last_flow > cfg.draw_flow_min && t1 < OUTLET_CUTOFF_C) {
                 self.litres = 0.0;
             } else if drop > 0.5 {
@@ -162,12 +139,9 @@ mod tests {
     }
 
     #[test]
-    // @lat: [[tests#DHW draw tracking]]
     fn six_litre_draw_and_delayed_pulse_are_one_draw() {
         let cfg = cfg();
         let mut b = Balance::new(row(0, 2000., 0., 45.), 100.).unwrap();
-        // 720 L/h = 0.2 L/s. If a poll period is assumed instead of using
-        // source timestamps, neither intermediate balance will be correct.
         for (ms, expected) in [(7500, 98.5), (19_000, 96.2), (30_000, 94.)] {
             assert!(b.advance(row(ms, 2000., 720., 45.), None, &cfg));
             assert!((b.litres() - expected).abs() < 1e-10);
@@ -251,16 +225,14 @@ mod tests {
         let cfg = cfg();
         let mut b = Balance::new(row(0, 0., 0., 39.9), 100.).unwrap();
         for (ms, flow, t1, expected) in [
-            (10_000, 0., 39.9, 100.),  // idle
-            (20_000, 360., 39.9, 99.), // first drawing sample only
-            (30_000, 360., 40., 98.),  // sustained, exactly at cutoff
-            (40_000, 360., 39.9, 0.),  // no relative drop large enough
-            (50_000, 0., 45., 0.),     // real exhaustion is sticky
+            (10_000, 0., 39.9, 100.),
+            (20_000, 360., 39.9, 99.),
+            (30_000, 360., 40., 98.),
+            (40_000, 360., 39.9, 0.),
+            (50_000, 0., 45., 0.),
         ] {
             assert!(b.advance(row(ms, 0., flow, t1), None, &cfg));
             assert_eq!(b.litres(), expected);
-            // In particular, replaying the first cold drawing row is not a
-            // second observation establishing sustained flow.
             assert!(b.advance(row(ms, 0., flow, t1), None, &cfg));
             assert_eq!(b.litres(), expected);
         }
@@ -285,10 +257,10 @@ mod tests {
         assert!(b.advance(last, Some(46.), &cfg));
         let next = row(20_000, 20., 360., 45.);
         for (bad, lower) in [
-            (row(35_001, 30., 360., 40.), None), // true gap, not just a missed poll
+            (row(35_001, 30., 360., 40.), None),
             (row(9000, 20., 360., 45.), None),
-            (row(20_000, 19., 360., 45.), None), // reset
-            (row(10_000, 30., 360., 45.), None), // conflicting same-time rows
+            (row(20_000, 19., 360., 45.), None),
+            (row(10_000, 30., 360., 45.), None),
             (row(10_000, 20., 0., 45.), None),
             (row(10_000, 20., 360., 43.), None),
             (MeterSample { flow: None, ..next }, None),
@@ -303,7 +275,7 @@ mod tests {
             assert_eq!(b.sample().inputs(), last.inputs());
             assert_eq!(b.litres(), 99.);
         }
-        assert!(b.advance(row(35_000, 20., 360., 44.), None, &cfg)); // 25 s valid
+        assert!(b.advance(row(35_000, 20., 360., 44.), None, &cfg));
         assert_eq!(b.litres(), 20.);
     }
 }

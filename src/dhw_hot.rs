@@ -1,5 +1,3 @@
-//! Date an independent full reference at the end of a charge, then replay the
-//! same draw balance used live. Neither startup nor a hot standby poll refills it.
 use crate::{dhw_draw::Balance, dhw_gap::MeterSample, plausible_water_temp, DhwConfig};
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio_postgres::GenericClient;
@@ -9,13 +7,10 @@ const FULL_LOWER_C: f64 = 45.0;
 const HOT_OUTLET_C: f64 = 44.0;
 const LOWER_CADENCE: TimeDelta = TimeDelta::seconds(60);
 const METER_CADENCE: TimeDelta = TimeDelta::seconds(25);
-// The November 29 history has a 97 s lower gap and a 124 s status gap after
-// confirmation. Bridge these short holes, not hours without heat history.
 const LOWER_GAP: TimeDelta = TimeDelta::seconds(150);
 const STATUS_GAP: TimeDelta = TimeDelta::seconds(150);
 const COMPRESSOR: &str = "Warm_Water_Compressor_active";
 const OVERRUN: &str = "Warm_Water_Overrun";
-// The 10 L register step is not exactly 10 L after float32 m³ conversion.
 const LEGACY_REGISTER_STEP: f64 = 10.02;
 
 type Lower = (DateTime<Utc>, Option<f64>);
@@ -50,8 +45,6 @@ struct CompressorEpisode {
 }
 
 fn completed_charge(status: &[Status], end: DateTime<Utc>) -> Option<CompressorEpisode> {
-    // A later run (even a known start without compression) invalidates the
-    // earlier reference. Overrun ends an episode; it doesn't start another.
     let last_heat = status.iter().rposition(|(_, value)| {
         value
             .as_deref()
@@ -69,8 +62,6 @@ fn completed_charge(status: &[Status], end: DateTime<Utc>) -> Option<CompressorE
         };
         let idle = non_dhw(value);
         if value == OVERRUN && ended {
-            // Overrun after unrelated operation is evidence of another episode
-            // even if its compressor polls were missed.
             return None;
         }
         if !idle && value != OVERRUN {
@@ -85,8 +76,6 @@ fn completed_charge(status: &[Status], end: DateTime<Utc>) -> Option<CompressorE
     if !ended || end - previous > STATUS_GAP {
         return None;
     }
-    // Include a hot crossing observed during the same episode, rather than
-    // moving its reference forward to a still-hot poll after compression.
     let mut first = *last_active;
     for (at, value) in status[..last_heat].iter().rev() {
         if first - *at > STATUS_GAP {
@@ -113,9 +102,6 @@ fn confirmed_lower(
     lower: &[Lower],
     end: DateTime<Utc>,
 ) -> Option<(DateTime<Utc>, f64)> {
-    // Only the first hot poll of the episode or its immediate heat soak is
-    // eligible. A dated sub-threshold predecessor distinguishes this crossing
-    // from an already hot plateau (including after a later partial charge).
     let i = lower.iter().position(|&(at, value)| {
         at >= episode.first && valid_lower(value).is_some_and(|v| v >= FULL_LOWER_C)
     })?;
@@ -132,8 +118,6 @@ fn confirmed_lower(
     {
         return None;
     }
-    // After confirmation, a lower poll can cool or be briefly absent. Neither
-    // event creates a new anchor, and a long unobserved interval isn't replayable.
     let mut previous = confirmed;
     for &(time, temp) in &lower[i + 2..] {
         if valid_lower(temp).is_none() {
@@ -175,8 +159,6 @@ fn replay(
         return None;
     }
     if start.time < at {
-        // The lower probe timestamps the reference, but the meter may straddle
-        // it. Do not claim full if a draw or register step straddled that instant.
         let (v, t, f) = meter.get(i + 1)?.inputs()?;
         if v != volume || t < HOT_OUTLET_C || f != 0. {
             return None;
@@ -193,9 +175,6 @@ fn replay(
     let mut saved = checkpoints.iter().peekable();
     for pair in meter[i..].windows(2) {
         let [prev, sample] = [pair[0], pair[1]];
-        // A checkpoint was written after its meter observation. Apply only an
-        // upper bound at the last available sample as of its write, then debit
-        // subsequent draws from that bound rather than capping only at the end.
         while let Some(&(_, litres, version)) = saved.next_if(|(time, _, _)| *time < sample.time) {
             apply_checkpoint(
                 &mut balance,
@@ -243,9 +222,6 @@ fn apply_checkpoint(
     lower_cap: f64,
     by_register: f64,
 ) {
-    // v2/v3 have no cap provenance or source timestamp. A one-step disagreement
-    // is ordinary register quantization. Only restrict when both the independent
-    // balance and the legacy register projection disagree beyond that step.
     if saved.is_finite()
         && saved >= 0.
         && (version == 4
@@ -258,8 +234,6 @@ fn apply_checkpoint(
     }
 }
 
-/// Recover on demand after the caller observes live idle. The caller still
-/// owns live status and endpoint freshness; history is bounded by the meter time.
 pub(super) async fn recover(
     pg: &(impl GenericClient + Sync),
     end: MeterSample,
@@ -370,7 +344,6 @@ mod tests {
         assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
     }
 
-    // @lat: [[tests#DHW loop orchestration#Hot lower-probe recovery]]
     #[test]
     fn replay_debits_before_confirmation_and_during_lower_gap_without_a_new_reference() {
         let history = lower(&[(10, 44.5), (40, 45.), (70, 45.5), (100, 44.5), (180, 41.)]);
@@ -540,11 +513,10 @@ mod tests {
             .litres()
         };
         close(run(210., 3), 217.);
-        // Even one step below the register projection is still ambiguous.
         close(run(200., 3), 217.);
         close(run(20., 3), 19.);
         close(run(0., 3), 0.);
-        close(run(211., 4), 210.); // honor even a small later v4 cap
+        close(run(211., 4), 210.);
     }
 
     #[tokio::test]
@@ -559,11 +531,6 @@ mod tests {
         let (mut client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
         let pg = client.transaction().await.unwrap();
-        // November 29: final compressor report 13:43:48, lower first hot at
-        // 13:44:29 then 13:45:00. Preserve those readings, both register steps'
-        // observed magnitudes, 17.80278 L by flow, and the observed status/
-        // lower gap lengths. Reconstruct the intervening polls from the
-        // observed ten-second cadence, flow aggregates and cooling trend.
         pg.batch_execute(
             "CREATE TEMP TABLE multical(time timestamptz, dhw_volume_v1 float8, dhw_t1 float8, dhw_flow float8);
              CREATE TEMP TABLE ebusd_poll_text(time timestamptz, field text, value text);
