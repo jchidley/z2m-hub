@@ -10,6 +10,8 @@ z2m-hub is defined by a small set of LAN protocols: HTTP for the dashboard, WebS
 
 The embedded dashboard and any LAN clients use the axum routes registered by the server.
 
+On the phone, the hot-water reading and manual Boost button come first, followed by the light switches, room comfort form, and space-heating controls. Boost status stays on the button; probe temperatures remain available through the status API.
+
 Key endpoints are:
 
 - `GET /` for the embedded mobile dashboard

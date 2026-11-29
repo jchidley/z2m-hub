@@ -839,6 +839,7 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
 
   /* Boost button */
   .boost-btn {
+    margin-top: 10px;
     width: 100%;
     border: none;
     border-radius: 12px;
@@ -860,11 +861,6 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
   @keyframes pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.5; }
-  }
-  .dhw-info {
-    font-size: 13px;
-    color: #666;
-    margin-top: 6px;
   }
 
   /* Heating */
@@ -912,32 +908,18 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
 </head>
 <body>
   <div class="section">
-    <h2>💧 Hot Water</h2>
+    <h2>Hot water</h2>
     <p><span class="litres" id="litres">—</span><span class="hw-age" id="hw-age"></span></p>
-  </div>
-
-  <div class="section">
-    <h2>🔥 Hot Water Boost</h2>
     <button class="boost-btn" id="boost-btn" onclick="boostDhw()">Boost</button>
-    <div class="dhw-info" id="dhw-info"></div>
   </div>
 
   <div class="section">
-    <h2>🏠 Space heating</h2>
-    <div class="heating-mode" id="heating-mode">—</div>
-    <p>Hot water stays on Vaillant timers.</p>
-    <div class="heating-btns">
-      <button class="mode-btn" onclick="heatingAction('preview')">Preview (no writes)</button>
-      <button class="mode-btn" onclick="heatingAction('start-trial')">Start adaptive period</button>
-      <button class="mode-btn" onclick="heatingAction('handback')">Return to Vaillant control</button>
-    </div>
-    <div class="heating-info" id="heating-reason"></div>
-    <div role="status" id="heating-result"></div>
+    <h2>Lights</h2>
+    <div id="lights"></div>
   </div>
 
   <div class="section">
-    <h2>Room comfort</h2>
-    <form id="comfort-form">
+    <form id="comfort-form" aria-label="Room comfort">
       <label>Who
         <select id="comfort-person" required>
           <option value="">Choose a person</option>
@@ -966,13 +948,20 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
       </label>
       <label>When (leave blank for now) <input id="comfort-time" type="datetime-local"></label>
       <button type="submit" class="mode-btn" id="comfort-save">Save comfort report</button>
-      <div role="status" id="comfort-result">Records an observation. Does not change the heating.</div>
+      <div role="status" id="comfort-result"></div>
     </form>
   </div>
 
   <div class="section">
-    <h2>💡 Lights</h2>
-    <div id="lights"></div>
+    <h2>Space heating</h2>
+    <div class="heating-mode" id="heating-mode">—</div>
+    <div class="heating-btns">
+      <button class="mode-btn" onclick="heatingAction('preview')">Preview (no writes)</button>
+      <button class="mode-btn" onclick="heatingAction('start-trial')">Start adaptive period</button>
+      <button class="mode-btn" onclick="heatingAction('handback')">Return to Vaillant control</button>
+    </div>
+    <div class="heating-info" id="heating-reason"></div>
+    <div role="status" id="heating-result"></div>
   </div>
 
 <script>
@@ -1028,7 +1017,7 @@ function buildLights() {
     row.className = 'light-row';
     row.id = 'light-' + name;
     row.innerHTML = `
-      <span class="light-name">${name}</span>
+      <span class="light-name">${name.replaceAll('_', ' ')}</span>
       <div class="toggle" id="toggle-${name}"></div>`;
     row.addEventListener('click', () => toggleLight(name));
     container.appendChild(row);
@@ -1077,21 +1066,12 @@ async function updateDhwStatus() {
     const d = await r.json();
     if (!d.ok) return;
     const btn = document.getElementById('boost-btn');
-    const info = document.getElementById('dhw-info');
     if (d.charging) {
       btn.textContent = 'Boosting…';
       btn.className = 'boost-btn charging';
-      let parts = [];
-      if (d.cylinder_temp > 0) parts.push('Lower ' + d.cylinder_temp.toFixed(1) + '°C');
-      if (d.t1_hot != null) parts.push('Top ' + d.t1_hot.toFixed(1) + '°C');
-      info.textContent = parts.join(' · ') || d.return_temp + '°C';
     } else {
       btn.textContent = 'Boost';
       btn.className = 'boost-btn';
-      let parts = [];
-      if (d.t1_hot != null) parts.push('Top ' + d.t1_hot.toFixed(1) + '°C');
-      if (d.cylinder_temp > 0) parts.push('Lower ' + d.cylinder_temp.toFixed(1) + '°C');
-      info.textContent = parts.join(' · ');
     }
   } catch(e) { console.error(e); }
 }
