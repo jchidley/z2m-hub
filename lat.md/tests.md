@@ -410,6 +410,8 @@ After an unknown charge status, already-active charging and a subsequent idle ti
 
 Replay the November post-charge heat soak: the first 45°C lower reading is the reference, not the last hot reading. A later 10 L register step leaves about 210 L even after restart; a second step leaves about 200 L.
 
+After the full reference is confirmed, bridge a short missing lower reading only with flat, zero-flow, continuously sampled warm meter evidence and stable lower endpoints. Do not bridge a draw, a reset, a long gap, or an open end.
+
 Reject an isolated hot spike, a cold outlet, a draw at the anchor, thermal cap, register reset, or missing coverage. The PostgreSQL fixture checks the real queries and that a contrary numeric checkpoint vetoes replay.
 
 ### Meter and temperature discontinuities invalidate the estimate

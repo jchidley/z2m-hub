@@ -310,6 +310,8 @@ struct DhwState {
     /// The draw model's point estimate, exposed and written only when Known.
     remaining: f64,
     quantity: Quantity,
+    // Phone history only, never a model/DB input. Time is the source meter sample.
+    last_known: Option<(chrono::DateTime<Utc>, f64)>,
     last_sample: Option<MeterSample>,
     /// Volume register at last charge completion (for tracking usage)
     volume_at_reset: f64,
@@ -424,6 +426,7 @@ async fn main() {
         full_litres: config.dhw.full_litres,
         remaining: 0.0,
         quantity: Quantity::Unknown,
+        last_known: None,
         last_sample: None,
         volume_at_reset: 0.0,
         last_volume: 0.0,
@@ -522,7 +525,18 @@ async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value>
         Quantity::Range(range) if !inputs_unavailable => Some(range.litres),
         _ => None,
     };
+    let previous = dhw
+        .last_known
+        .filter(|(at, _)| {
+            let age = Utc::now() - *at;
+            estimate_unknown
+                && range.is_none()
+                && age >= chrono::TimeDelta::zero()
+                && age <= chrono::TimeDelta::minutes(30)
+        })
+        .map(|(at, litres)| serde_json::json!({"litres":litres,"sample_at":at.to_rfc3339()}));
     Json(serde_json::json!({
+        "last_known_estimate":previous,
         "remaining_litres": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.remaining) },
         "remaining_litres_range": range,
         "full_litres": dhw.full_litres,
@@ -950,7 +964,7 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
       <div class="tank"><div class="water" id="water"></div></div>
       <div class="hw-info">
         <div class="litres" id="litres">—</div>
-        <div class="hw-label">litres remaining</div>
+        <div class="hw-label" id="hw-label">litres remaining</div>
         <div class="hw-status" id="hw-status"></div>
         <div class="hw-updated" id="hw-updated"></div>
       </div>
@@ -992,7 +1006,7 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
           <option value="conservatory">Conservatory</option><option value="elvina">Elvina’s room</option>
           <option value="front">Front room</option><option value="hall">Hall</option>
           <option value="jackcarol">Jack and Carol’s room</option><option value="kitchen">Kitchen</option>
-          <option value="landing">Landing</option><option value="leather">Leather</option>
+          <option value="landing">Landing</option><option value="leather" selected>Leather</option>
           <option value="office">Office</option><option value="shower">Shower room</option>
           <option value="sterling">Sterling’s room</option><option value="top_landing">Top landing</option>
           <option value="_other">Other room</option>
@@ -1001,7 +1015,7 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
       <label id="comfort-other-label" hidden>Room name <input id="comfort-other" maxlength="80"></label>
       <label>How did it feel?
         <select id="comfort-sensation" required>
-          <option value="">Choose hot or cold</option>
+          <option value="ok" selected>OK (comfortable)</option>
           <option value="too_hot">Too hot</option><option value="too_cold">Too cold</option>
         </select>
       </label>
@@ -1023,12 +1037,14 @@ async function updateHotWater() {
   try {
     const r = await fetch('/api/hot-water');
     const d = await r.json();
-    if (!d.ok) return;
+    if (!r.ok || !d.ok) throw new Error('Hot-water status unavailable');
     const litresEl = document.getElementById('litres');
     const updatedEl = document.getElementById('hw-updated');
     const waterEl = document.getElementById('water');
     const el = document.getElementById('hw-status');
 
+    const label = document.getElementById('hw-label');
+    label.textContent = 'litres remaining';
     waterEl.classList.remove('cool', 'warm', 'unknown');
 
     if (d.remaining_litres_range) {
@@ -1063,6 +1079,13 @@ async function updateHotWater() {
       } else {
         updatedEl.textContent = 'Multical data unavailable';
       }
+      const last = d.last_known_estimate;
+      if (Number.isFinite(last?.litres)) {
+        litresEl.textContent = '~' + Math.round(last.litres);
+        label.textContent = 'litres at last estimate';
+        el.textContent = 'Not a live reading';
+        updatedEl.textContent = new Date(last.sample_at).toLocaleTimeString() + ' · ' + updatedEl.textContent;
+      }
       return;
     }
 
@@ -1089,7 +1112,14 @@ async function updateHotWater() {
     } else {
       updatedEl.textContent = '';
     }
-  } catch(e) { console.error(e); }
+  } catch(e) {
+    document.getElementById('litres').textContent = '?';
+    document.getElementById('water').classList.add('unknown');
+    document.getElementById('hw-label').textContent = 'litres remaining';
+    document.getElementById('hw-status').textContent = 'Dashboard offline';
+    document.getElementById('hw-status').className = 'hw-status unknown';
+    document.getElementById('hw-updated').textContent = 'No live hot-water reading';
+  }
 }
 
 function buildLights() {
@@ -1252,8 +1282,11 @@ comfort('form').addEventListener('submit', async event => {
       throw new Error(d.error || 'No matching receipt. Retry to check.');
     sessionStorage.removeItem(comfortKey);
     comfort('time').value = '';
-    comfort('sensation').value = '';
-    result.textContent = 'Recorded: ' + d.person + ', ' + d.room + ', ' + d.sensation.replace('_',' ')
+    comfort('room').value = 'leather';
+    comfort('other').value = '';
+    showRoomInput();
+    comfort('sensation').value = 'ok';
+    result.textContent = 'Recorded: ' + d.person + ', ' + d.room + ', ' + (d.sensation === 'ok' ? 'OK' : d.sensation.replace('_',' '))
       + ' at ' + new Date(d.observed_at).toLocaleString() + '.';
   } catch (e) { result.textContent = 'Not confirmed: ' + e.message; }
   btn.disabled = false;
@@ -1806,6 +1839,21 @@ fn apply_hot_reference(s: &mut DhwState, meter: MeterSample, r: dhw_hot::Referen
     info!("DHW hot lower reference at {}: lower {:.1}°C, outlet {:.1}°C, {:.0} L drawn, estimate {:.0} L",r.at,r.lower,r.t1,volume-r.volume,s.remaining);
 }
 
+fn remember_phone_estimate(s: &mut DhwState, now: chrono::DateTime<Utc>) {
+    if matches!(s.quantity, Quantity::Known)
+        && !s.storage_unavailable
+        && !s.multical_stale
+        && !s.charge_status_unavailable
+    {
+        if let Some(sample) = s
+            .last_sample
+            .filter(|m| m.fresh_at(now) && m.inputs().is_some())
+        {
+            s.last_known = Some((sample.time, s.remaining));
+        }
+    }
+}
+
 async fn persist_dhw_tick(s: &mut DhwState, should_write: bool, pg: &dyn PgAccess) {
     if should_write {
         s.pending_write = !tokio::time::timeout(IO_TIMEOUT, pg.write_dhw(s))
@@ -1959,6 +2007,7 @@ async fn dhw_tracking_loop(
                 }
             }
         }
+        remember_phone_estimate(&mut s, Utc::now());
         persist_dhw_tick(&mut s, should_write, pg.as_ref()).await;
     }
 }
@@ -2225,6 +2274,7 @@ mod tests {
             full_litres: 177.0,
             remaining: 100.0,
             quantity: Quantity::Known,
+            last_known: None,
             last_sample: None,
             volume_at_reset: 0.0,
             last_volume: 0.0,
@@ -4693,6 +4743,30 @@ gap_dissolved = 2.0
         assert_eq!(resp["hwc_storage"], serde_json::json!(25.5));
         assert_eq!(resp["multical_stale"], serde_json::json!(true));
         assert_eq!(resp["timestamp"], serde_json::json!("2026-04-16T10:08:50Z"));
+    }
+
+    #[tokio::test]
+    async fn unknown_shows_dated_phone_history_but_never_as_live_litres() {
+        let state = test_app_state(dead_test_pg());
+        let now = Utc::now();
+        {
+            let mut s = state.dhw_state.lock().await;
+            s.last_sample = Some(sample(now, 1000., 46.));
+            s.remaining = 210.;
+            remember_phone_estimate(&mut s, now);
+            break_dhw_continuity(&mut s);
+            s.charge_status_unavailable = true;
+            s.last_sample = Some(sample(now + chrono::TimeDelta::seconds(10), 1010., 46.));
+            remember_phone_estimate(&mut s, now + chrono::TimeDelta::seconds(10));
+        }
+        let Json(view) = api_hot_water(State(state.clone())).await;
+        assert!(view["remaining_litres"].is_null());
+        assert_eq!(view["last_known_estimate"]["litres"], 210.);
+        assert_eq!(view["last_known_estimate"]["sample_at"], now.to_rfc3339());
+        state.dhw_state.lock().await.last_known =
+            Some((now - chrono::TimeDelta::minutes(31), 210.));
+        let Json(view) = api_hot_water(State(state)).await;
+        assert!(view["last_known_estimate"].is_null());
     }
 
     // @lat: [[tests#HTTP API#DHW boost returns ok true only for done]]

@@ -25,6 +25,30 @@ pub(super) fn eligible(meter: MeterSample, now: DateTime<Utc>, lower: f64) -> bo
         && (HOT_OUTLET_C..100.).contains(&lower)
 }
 
+// Only bridge a bracketed gap *after* a full reference was confirmed. The
+// complete meter series is independently validated below; never bridge a
+// moving register, observed flow, changing temperature, or an open-ended gap.
+fn stable_idle_bracket(meter: &[MeterSample], from: DateTime<Utc>, until: DateTime<Utc>) -> bool {
+    let left = meter.partition_point(|m| m.time <= from);
+    let right = meter.partition_point(|m| m.time < until);
+    let Some(rows) = left.checked_sub(1).and_then(|i| meter.get(i..=right)) else {
+        return false;
+    };
+    let Some(first) = rows.first() else {
+        return false;
+    };
+    let Some((volume, t1, _)) = first.inputs() else {
+        return false;
+    };
+    from - first.time <= METER_CADENCE
+        && rows.last().is_some_and(|m| m.time - until <= METER_CADENCE)
+        && rows.iter().all(|m| {
+            m.inputs().is_some_and(|(v, t, f)| {
+                v == volume && f == 0.0 && t >= HOT_OUTLET_C && (t - t1).abs() <= 0.5
+            })
+        })
+}
+
 fn replay(
     boundary: DateTime<Utc>,
     lower: &[(DateTime<Utc>, Option<f64>)],
@@ -39,12 +63,22 @@ fn replay(
     let mut prev = boundary;
     let mut first = None;
     let mut confirmed = false;
+    let mut previous_temp: Option<f64> = None;
     for &(t, raw) in lower {
         let temp = raw.filter(|v| plausible_water_temp(*v))?;
-        if t <= prev || t - prev > LOWER_CADENCE || t > end.time {
+        if t <= prev || t > end.time {
+            return None;
+        }
+        if t - prev > LOWER_CADENCE
+            && !(confirmed
+                && t - prev <= TimeDelta::seconds(90)
+                && previous_temp.is_some_and(|v| (temp - v).abs() <= 0.5)
+                && stable_idle_bracket(meter, prev, t))
+        {
             return None;
         }
         prev = t;
+        previous_temp = Some(temp);
         if first.is_none() && temp >= FULL_LOWER_C {
             first = Some((t, temp));
         } else if first.is_some() {
@@ -193,6 +227,61 @@ mod tests {
         assert_eq!(r.at, t(40));
         assert_eq!(220.0 - (meter(100).volume.unwrap() - r.volume), 210.0);
     }
+    #[test]
+    fn brief_lower_gap_only_after_reference_with_flat_warm_idle_meter() {
+        let lower = [
+            (t(10), Some(45.0)),
+            (t(40), Some(45.0)),
+            (t(70), Some(44.5)),
+            (t(144), Some(44.5)),
+        ];
+        let meter: Vec<_> = (0..=15)
+            .map(|n| MeterSample {
+                time: t(n * 10),
+                volume: Some(120.),
+                flow: Some(0.),
+                t1: Some(46.26),
+            })
+            .collect();
+        let run = |l: &[(_, _)], m: &[MeterSample]| {
+            replay(t(0), l, m, *m.last().unwrap(), 44.5).is_some()
+        };
+        assert!(run(&lower, &meter));
+        for which in 0..5 {
+            let mut m = meter.clone();
+            match which {
+                0 => m[9].flow = Some(12.),
+                1 => m[9].t1 = Some(45.5),
+                2 => {
+                    for s in &mut m[10..] {
+                        s.volume = Some(130.);
+                    }
+                }
+                3 => {
+                    m.drain(9..12);
+                }
+                _ => {
+                    m.pop();
+                }
+            }
+            assert!(!run(&lower, &m));
+        }
+        let mut moving = lower;
+        moving[3].1 = Some(45.5);
+        assert!(!run(&moving, &meter));
+        let mut long = lower;
+        long[2].0 = t(50);
+        assert!(!run(&long, &meter));
+        assert!(!run(
+            &[
+                (t(10), Some(45.0)),
+                (t(80), Some(45.0)),
+                (t(130), Some(45.0))
+            ],
+            &meter
+        ));
+    }
+
     #[test]
     fn no_reset_from_single_hot_spike_cold_outlet_draw_at_anchor_gap_reset_or_cap() {
         let times = [
