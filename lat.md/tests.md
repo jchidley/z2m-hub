@@ -400,11 +400,17 @@ Malformed or partial responses with no valid positive must invalidate a point wi
 
 An explicit `load` or a structurally valid `Status01` with `hwc` starts charge tracking even if the other request fails or returns garbage.
 
-### Only a newly tracked crossover completion restores a point
+### Live crossover requires a newly tracked completion
 
 A newly tracked cycle with crossover and an observed end restores 220 L.
 
 After an unknown charge status, already-active charging and a subsequent idle tick cannot reuse pre-gap crossover. A partial charge or crossover without completion cannot restore a point.
+
+### Hot lower-probe recovery
+
+Replay the November post-charge heat soak: the first 45°C lower reading is the reference, not the last hot reading. A later 10 L register step leaves about 210 L even after restart; a second step leaves about 200 L.
+
+Reject an isolated hot spike, a cold outlet, a draw at the anchor, thermal cap, register reset, or missing coverage. The PostgreSQL fixture checks the real queries and that a contrary numeric checkpoint vetoes replay.
 
 ### Meter and temperature discontinuities invalidate the estimate
 

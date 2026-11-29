@@ -14,7 +14,7 @@ The model reads charge status and `HwcStorageTemp` directly from eBUS, and T1, d
 
 Hot outlet T1 and lower-cylinder storage temperature are usable only for a numeric reading strictly between 0°C and 100°C, excluding subnormal-scale float32 values. These broad bounds reject the observed zero and 131,077°C faults without treating a cool cylinder as a sensor failure. A missing, malformed or failed temperature read is unavailable, not zero. Cold inlet T2 is used in capacity analysis, not as a substitute for either sensor in the running estimator.
 
-Missing or invalid storage, meter or charge status, or a discontinuous register, invalidates the litres estimate and charge evidence. Resuming fresh telemetry does not re-anchor a saved number. The controller writes one invalidation event when it loses a point; failed writes are retried. Recovering from an in-process discontinuity is conservative: wait for a newly tracked crossover completion.
+Missing or invalid storage, meter or charge status, or a discontinuous register, invalidates the litres estimate and charge evidence. Resuming fresh telemetry does not re-anchor a saved number. The controller writes one invalidation event when it loses a point; failed writes are retried. After a gap, either a newly tracked crossover completion or independently dated hot lower-cylinder evidence can establish a new estimate.
 
 ## Charge detection
 
@@ -30,6 +30,16 @@ Crossover is evidence collected during an active charge. It does not by itself r
 
 Once `hwc_now >= t1_at_charge_start`, the cycle is marked as having achieved crossover. On charge completion with crossover, remaining litres are reset to `full_litres`, the state becomes `full`, and the end-of-charge T1/HwcStorage snapshot becomes the baseline for later standby decay.
 
+## Hot lower-cylinder reference
+
+Two successive independent lower-probe samples at or above 45°C, corroborated by a hot, non-drawing outlet (T1 ≥44°C at the reference), establish the calibrated full estimate at the **first** hot sample.
+
+The probe is not at the physical bottom. This is usable volume to a 40°C outlet cutoff, not vessel capacity or proof of uniform temperature. See [[dhw-capacity]].
+
+On idle recovery, look back up to 24 hours from the fresh Multical sample for the last recorded DHW compressor activity or a distinctly cooler lower zone (5–42°C). Start the thermal sequence there, not at restart. Require lower history at most 60 s apart and valid meter history at most 25 s apart around and after the reference. Debit the actual cumulative meter change from that reference; a still-hot probe does not restore drawn litres. No saved litre value establishes the number.
+
+Replay is for a still-warm cylinder: both current probes must be at least 44°C, charge status idle and flow zero. Cold or missing samples, register resets, a draw at the reference, a thermal draw cap or conflicting lower checkpoint block replay. Ordinary live draw and crossover tracking continue unchanged. Thermal-reference rows use model version 3; the API exposes the reference timestamp separately from the crossover flag. No DHW control settings are changed.
+
 ## No-crossover completion model
 
 A charge that ends before crossover is interpreted through the temperature gap between T1 and HwcStorage.
@@ -41,7 +51,7 @@ The model compares `gap = t1_now - hwc_now` against config thresholds:
 - gaps between those thresholds interpolate between unchanged and the inferred refill
 - the equality boundaries stay on the interpolation path, so exact `gap_dissolved` and `gap_sharp` do not take the strict outer branches
 
-Without crossover the state is partial. Gap-based credit uses the earlier 177 L inflection estimate (or the selected capacity if lower); it never reduces a higher prior estimate. Re-anchor draw tracking to the credited litres at charge end. No-crossover credits require a previously known estimate; they cannot establish a point after a gap. Only crossover completion resets to the calibrated 220 L.
+Without crossover the state is partial. Gap-based credit uses the earlier 177 L inflection estimate (or the selected capacity if lower); it never reduces a higher prior estimate. Re-anchor draw tracking to the credited litres at charge end. No-crossover credits require a previously known estimate; they cannot establish a point after a gap. Gap-based partial-charge credit is not a full reference.
 
 ## Draw tracking
 
@@ -75,7 +85,7 @@ The runtime contract is one-way and defensive: a sane database recommendation ma
 
 ## Restart recovery
 
-Restart reports an evidence-backed range or unknown, not a reconstructed point.
+The saved-row restart path reports a range or unknown, never a point. Independently, [[dhw#Hot lower-cylinder reference]] can establish a new temperature-based estimate.
 
 Only the newest `dhw` row (up to 24 hours old) is considered. A NULL marker is authoritative. A usable saved amount is capped at the selected capacity, not rescaled. The first fresh snapshot is the recovery endpoint, not an anchor stamped onto the old estimate.
 
@@ -85,7 +95,7 @@ Check heat separately: require recognized non-DHW `Statuscode` and storage histo
 
 An unchanged register supports `[max(0, saved − 10), saved]` litres relative to the saved model estimate. A positive measured advance leaves uncertainty at both ends of the quantized register (a full step can mean roughly 0–20 L of draw), so this path does not display a range after an advance. The dashboard shows at most a 10 L-wide approximate range as of the meter sample, not a promise about water drawn after it. Once a new draw is reflected in the register, the temperatures no longer support the range, a charge starts, or inputs break continuity, report unknown. The range is not restored across a second restart with only an invalidation marker available.
 
-The dashboard and scheduler never receive a midpoint or an implied zero. `GET /api/hot-water` has NULL `remaining_litres` for a range or unknown, and a separate display-only `remaining_litres_range` for a bound. The scheduler reads the newest database row (including NULL) and retains its independent temperature triggers. Until the hub can actually write the marker, a separate scheduler can still see an older eligible numeric row. Use a freshly observed idle-to-active charge, crossover, and usable idle completion to restore a point estimate.
+The dashboard and scheduler never receive a midpoint or an implied zero. `GET /api/hot-water` has NULL `remaining_litres` for a range or unknown, and a separate display-only `remaining_litres_range` for a bound. The scheduler reads the newest database row (including NULL) and retains its independent temperature triggers. Until the hub can actually write the marker, a separate scheduler can still see an older eligible numeric row. A tracked crossover completion or an independently verified hot lower-cylinder reference can restore a point estimate.
 
 ## Restart gap requirement
 

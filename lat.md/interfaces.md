@@ -23,6 +23,8 @@ The light toggle API is optimistic: it returns the intended new state before Zig
 
 `GET /api/hot-water` returns a numeric `remaining_litres` (including a genuine zero) only for a known estimate with usable inputs. A measured restart range has NULL `remaining_litres` and a display-only `remaining_litres_range: {min, max}`; without a supported range both are null. In both cases `charge_state` is `"unknown"` and `effective_t1`, `t1` and `crossover_achieved` are null. `multical_stale`, `storage_unavailable` and `charge_status_unavailable` independently describe the inputs; `hwc_storage` and the last observed Multical timestamp remain available when measured. The dashboard handles the range or unknown before calculating litres or filling the gauge.
 
+Known estimates are approximate. `hot_reference_at` is the UTC timestamp of the lower-probe full reference when it underlies the current estimate; otherwise null. The phone displays this time separately from the current meter timestamp.
+
 The separate `GET /api/dhw/status` endpoint returns null for unavailable `t1_hot` or `cylinder_temp` and retains a boolean `charging` for the boost UI: only a valid positive yields `true`. Boost and heating controls are unchanged.
 
 ## Zigbee2MQTT WebSocket protocol

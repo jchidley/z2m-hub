@@ -41,3 +41,9 @@ WHERE time BETWEEN :'st'::timestamptz AND :'en'::timestamptz;
 For context, the adjacent `heatpump-analysis/docs/dhw-reference.md` identifies a **300 L nominal** Kingspan AUXSN300ERP with **243 L geometric drawable volume** and an earlier 221 L field observation. The ten old `dhw_inflection` rows detect a temperature slope change, not necessarily exhaustion at 40°C. The nine old `dhw_capacity` recommendations (154–201 L) are not nine independent empty-tank tests.
 
 The configured full-charge calibration is 220 L; adopting it does not publish a database recommendation or refill the cylinder. A maximum across all charge temperatures, waiting times and draw types is not identified. For a cold-mains comparison, capture another independently verified full charge and a sustained bath-like draw to 40°C, with no reheat, continuous meter readings and valid inlet/outlet temperatures. For what remains after an interruption, use [[dhw#Restart recovery]], not a full-cylinder capacity number.
+
+## Heat-pump return temperature
+
+Return is heating-circuit water, not stored domestic water.
+
+At 13:38:48 UTC on November 29 the heat-meter return was 47.36°C, T1 45.24°C and lower storage 43.0°C. One minute before the last DHW compressor report, return was 48.29°C versus T1 46.03°C and lower storage 44.5°C. Lower storage reached 45°C in the following minute. On November 28 at 22:28:05 return had already fallen to 30.31°C while lower storage was 45°C. Status polls and valve transitions are not synchronous. These examples do not validate a return-equals-T1 threshold or a sharp return-temperature rise as a full indication.

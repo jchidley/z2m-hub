@@ -27,7 +27,7 @@ pub(crate) struct MeterSample {
 }
 
 impl MeterSample {
-    fn decode(row: &tokio_postgres::Row) -> Result<Self, tokio_postgres::Error> {
+    pub(super) fn decode(row: &tokio_postgres::Row) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {
             time: row.try_get(0)?,
             volume: row.try_get(1)?,

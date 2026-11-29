@@ -1,4 +1,5 @@
 mod dhw_gap;
+mod dhw_hot;
 
 use chrono::Utc;
 use dhw_gap::{MeterSample, RestartRange, IO_TIMEOUT, POLL_PERIOD};
@@ -316,6 +317,8 @@ struct DhwState {
     last_volume: f64,
     /// Persist a changed estimate or invalidation on the next write attempt.
     pending_write: bool,
+    /// Measured lower-probe reference behind this draw-down, not a crossover flag.
+    hot_reference_at: Option<chrono::DateTime<Utc>>,
     /// Whether the Multical-backed inputs needed for litre reporting are stale
     multical_stale: bool,
     /// Latest observed Multical timestamp from the PostgreSQL polling helpers
@@ -425,6 +428,7 @@ async fn main() {
         volume_at_reset: 0.0,
         last_volume: 0.0,
         pending_write: false,
+        hot_reference_at: None,
         multical_stale: true,
         multical_timestamp: String::new(),
         t1_at_charge_start: 0.0,
@@ -522,6 +526,7 @@ async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value>
         "remaining_litres": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.remaining) },
         "remaining_litres_range": range,
         "full_litres": dhw.full_litres,
+        "hot_reference_at": dhw.hot_reference_at.filter(|_| !estimate_unknown).map(|at|at.to_rfc3339()),
         "effective_t1": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.effective_t1) },
         "charge_state": if estimate_unknown { "unknown".to_string() } else { dhw.charge_state.to_string() },
         "crossover_achieved": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.crossover_achieved) },
@@ -1015,7 +1020,7 @@ async function updateHotWater() {
           ? 'Storage temperature unavailable'
           : d.charge_status_unavailable
             ? 'Charge status unavailable'
-            : 'Waiting for a verified full charge';
+            : 'Waiting for a hot lower-cylinder reading and continuous draw history';
       } else if (d.timestamp) {
         const t = new Date(d.timestamp);
         updatedEl.textContent = 'Multical stale since ' + t.toLocaleString();
@@ -1027,7 +1032,7 @@ async function updateHotWater() {
 
     const litres = Math.round(d.remaining_litres);
     const pct = Math.min(100, Math.max(0, (litres / d.full_litres) * 100));
-    litresEl.textContent = litres;
+    litresEl.textContent = '~' + litres;
     waterEl.style.height = pct + '%';
     // Colour by effective temperature: hot (≥42) → warm (38–42) → cool (<38)
     const et = d.effective_t1 || 0;
@@ -1039,15 +1044,12 @@ async function updateHotWater() {
     else if (litres <= 0) { el.textContent = 'Empty'; el.className = 'hw-status empty'; }
     else if (litres < 40 || (d.effective_t1 && d.effective_t1 < 42)) { el.textContent = 'Low'; el.className = 'hw-status low'; }
     else if (litres < 150) { el.textContent = 'OK'; el.className = 'hw-status ok'; }
-    else if (cs === 'partial') { el.textContent = 'Partial'; el.className = 'hw-status ok'; }
+    else if (cs === 'partial' || litres < Math.round(d.full_litres)) { el.textContent = 'Partial'; el.className = 'hw-status ok'; }
     else { el.textContent = 'Full'; el.className = 'hw-status full'; }
-    // Stale indicator: standby with ~ prefix
-    if (cs === 'standby' && litres > 0) {
-      litresEl.textContent = '~' + litres;
-    }
     if (d.timestamp) {
       const t = new Date(d.timestamp);
-      updatedEl.textContent = 'Updated ' + t.toLocaleTimeString();
+      updatedEl.textContent = 'Updated ' + t.toLocaleTimeString()
+        + (d.hot_reference_at ? ' · Lower cylinder hot at ' + new Date(d.hot_reference_at).toLocaleTimeString() : '');
     } else {
       updatedEl.textContent = '';
     }
@@ -1365,7 +1367,7 @@ struct DhwWriteRow {
 fn dhw_write_row(s: &DhwState) -> DhwWriteRow {
     DhwWriteRow {
         remaining_litres: s.remaining,
-        model_version: 2,
+        model_version: if s.hot_reference_at.is_some() { 3 } else { 2 },
         t1: s.current_t1,
         hwc_storage: s.current_hwc,
         effective_t1: s.effective_t1,
@@ -1489,6 +1491,7 @@ fn apply_no_crossover_charge(s: &mut DhwState, cfg: &DhwConfig, t1_now: f64, hwc
 
 fn apply_charge_completion(s: &mut DhwState, cfg: &DhwConfig, t1_now: f64, hwc_now: f64) {
     let full = s.full_litres;
+    s.hot_reference_at = None;
     s.t1_at_charge_end = t1_now;
     s.hwc_at_charge_end = hwc_now;
     s.charge_end_time = Some(std::time::Instant::now());
@@ -1584,6 +1587,7 @@ struct LiveDhwTick {
 }
 
 fn invalidate_dhw(s: &mut DhwState) {
+    s.hot_reference_at = None;
     if matches!(s.quantity, Quantity::Known) {
         warn!("DHW estimate lost continuity; invalidating persisted litres");
         s.pending_write = true;
@@ -1716,6 +1720,30 @@ fn apply_dhw_sample(
     )
 }
 
+fn apply_hot_reference(s: &mut DhwState, meter: MeterSample, r: dhw_hot::Reference) {
+    let (volume, _, _) = meter.inputs().expect("validated hot reference endpoint");
+    s.hot_reference_at = Some(r.at);
+    s.volume_at_reset = r.volume;
+    s.last_volume = volume;
+    s.remaining = (s.full_litres - (volume - r.volume)).clamp(0.0, s.full_litres);
+    s.quantity = Quantity::Known;
+    s.charge_state = if volume == r.volume {
+        DhwChargeState::Full
+    } else {
+        DhwChargeState::Partial
+    };
+    s.t1_at_charge_end = r.t1;
+    s.hwc_at_charge_end = r.lower;
+    s.effective_t1 = r.t1;
+    s.charge_end_time = (Utc::now() - r.at)
+        .to_std()
+        .ok()
+        .and_then(|age| std::time::Instant::now().checked_sub(age));
+    s.crossover_achieved = false;
+    s.hwc_crash_detected = false;
+    info!("DHW hot lower reference at {}: lower {:.1}°C, outlet {:.1}°C, {:.0} L drawn, estimate {:.0} L",r.at,r.lower,r.t1,volume-r.volume,s.remaining);
+}
+
 async fn persist_dhw_tick(s: &mut DhwState, should_write: bool, pg: &dyn PgAccess) {
     if should_write {
         s.pending_write = !tokio::time::timeout(IO_TIMEOUT, pg.write_dhw(s))
@@ -1772,6 +1800,7 @@ async fn dhw_tracking_loop(
     }
 
     let mut first = true;
+    let mut recent_charge = None;
     let mut interval = tokio::time::interval(POLL_PERIOD);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1822,8 +1851,52 @@ async fn dhw_tracking_loop(
             s.pending_write = true;
         }
 
+        let now = Utc::now();
         let mut s = state.lock().await;
-        let should_write = apply_dhw_sample(&mut s, cfg, sample, Utc::now(), charge_status, hwc);
+        let mut should_write = apply_dhw_sample(&mut s, cfg, sample, now, charge_status, hwc);
+        if charge_status == ChargeStatus::Active {
+            recent_charge = Some(now);
+        }
+        if s.crossover_achieved
+            && matches!(s.quantity, Quantity::Known)
+            && charge_status == ChargeStatus::Idle
+        {
+            recent_charge = None;
+        }
+        // Recover from independent thermal and draw history, not from an older
+        // litres row. Never re-anchor an ordinary known draw-down as it proceeds.
+        if let (Some(meter), Some(StorageTemp(lower)), ChargeStatus::Idle) =
+            (sample, hwc, charge_status)
+        {
+            if (!matches!(s.quantity, Quantity::Known) || recent_charge.is_some())
+                && dhw_hot::eligible(meter, now, lower)
+                && !s.drawing
+            {
+                let capacity = s.full_litres;
+                drop(s);
+                let found = tokio::time::timeout(IO_TIMEOUT, async {
+                    let client = pg.connect().await?;
+                    dhw_hot::lookup(&client, meter, lower, capacity).await
+                })
+                .await;
+                s = state.lock().await;
+                match found {
+                    Ok(Ok(Some(r)))
+                        if meter.fresh_at(Utc::now())
+                            && recent_charge.is_none_or(|charge| {
+                                r.at >= charge - chrono::TimeDelta::seconds(60)
+                            }) =>
+                    {
+                        apply_hot_reference(&mut s, meter, r);
+                        recent_charge = None;
+                        should_write = true;
+                    }
+                    Ok(Err(err)) => warn!("DHW hot-history check unavailable: {err}"),
+                    Err(_) => warn!("DHW hot-history check timed out"),
+                    _ => (),
+                }
+            }
+        }
         persist_dhw_tick(&mut s, should_write, pg.as_ref()).await;
     }
 }
@@ -2094,6 +2167,7 @@ mod tests {
             volume_at_reset: 0.0,
             last_volume: 0.0,
             pending_write: false,
+            hot_reference_at: None,
             multical_stale: false,
             multical_timestamp: "2026-01-01T00:00:00Z".to_string(),
             t1_at_charge_start: 40.0,
@@ -2113,6 +2187,60 @@ mod tests {
             storage_unavailable: false,
             charge_state: DhwChargeState::Full,
         }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn pg_hot_lower_replay_survives_restart_without_refilling_a_draw() {
+        let mut client = real_pg_client().await;
+        let pg = client.transaction().await.unwrap();
+        pg.batch_execute("CREATE TEMP TABLE dhw (LIKE dhw);
+          CREATE TEMP TABLE multical (LIKE multical);
+          CREATE TEMP TABLE ebusd_poll_text(time timestamptz,field text,value text);
+          CREATE TEMP TABLE ebusd_poll(time timestamptz,field text,value float8);
+          INSERT INTO ebusd_poll_text VALUES(now()-interval '140 seconds','Statuscode','Warm_Water_Compressor_active');
+          INSERT INTO ebusd_poll SELECT now()-i*interval '1 second','HwcStorageTemp',
+             CASE WHEN i>=110 THEN 44.5 ELSE 45.0 END FROM generate_series(10,130,30)i;
+          INSERT INTO multical(time,dhw_volume_v1,dhw_t1,dhw_flow) SELECT now()-i*interval '1 second',
+             CASE WHEN i>40 THEN 140050.0 ELSE 140060.0 END,46.3,CASE WHEN i=40 THEN 407 ELSE 0 END FROM generate_series(0,130,10)i;
+          INSERT INTO dhw(time,remaining_litres,charge_state) VALUES(now()-interval '20 seconds',NULL,'unknown');").await.unwrap();
+        let end = dhw_gap::latest_meter(&pg).await.unwrap().unwrap();
+        let r = dhw_hot::lookup(&pg, end, 44.5, 220.0)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut s = test_state();
+        s.full_litres = 220.0;
+        apply_hot_reference(&mut s, end, r);
+        assert_eq!(s.remaining, 210.0);
+        assert_eq!(dhw_write_row(&s).model_version, 3);
+        assert_eq!(s.hot_reference_at, Some(r.at));
+        assert!(!s.crossover_achieved);
+        assert_eq!(s.charge_state, DhwChargeState::Partial);
+        let idle = LiveDhwTick {
+            charge_status: ChargeStatus::Idle,
+            volume_now: 140060.,
+            t1_now: 46.3,
+            hwc_now: Some(StorageTemp(45.)),
+            dhw_flow: 0.0,
+        };
+        assert!(!apply_live_dhw_tick(&mut s, &test_cfg(), idle));
+        assert!(apply_live_dhw_tick(
+            &mut s,
+            &test_cfg(),
+            LiveDhwTick {
+                volume_now: 140070.,
+                ..idle
+            }
+        ));
+        assert_eq!(s.remaining, 200.0);
+        // A cap is negative evidence even across a restart.
+        pg.batch_execute("INSERT INTO dhw(time,remaining_litres,charge_state) VALUES(now()-interval '15 seconds',20,'partial');").await.unwrap();
+        assert!(dhw_hot::lookup(&pg, end, 45., 220.)
+            .await
+            .unwrap()
+            .is_none());
+        pg.rollback().await.unwrap();
     }
 
     fn test_automation_state() -> Arc<Mutex<AutomationState>> {
@@ -3436,7 +3564,7 @@ gap_dissolved = 2.0
         }
     }
 
-    // @lat: [[tests#DHW loop orchestration#Only a newly tracked crossover completion restores a point]]
+    // @lat: [[tests#DHW loop orchestration#Live crossover requires a newly tracked completion]]
     #[test]
     fn live_gap_discards_previous_charge_evidence_and_requires_new_full_charge() {
         let mut s = tracked_crossover_state();
