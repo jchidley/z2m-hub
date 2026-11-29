@@ -42,11 +42,11 @@ The design assumes low enough contention that coarse mutexes are acceptable.
 
 HTTP routes and the mobile UI are served directly from the same process that owns automation state.
 
-The root page is an embedded HTML string and the API surface includes hot-water state, DHW boost, lighting control, and a heating proxy. There is no separate frontend build, static asset pipeline, or SPA.
+The root page is an embedded HTML string and the API surface includes hot-water state, DHW boost, lighting control, and a heating proxy. The single-page dashboard needs no separate frontend build or static asset pipeline.
 
 ### Zigbee command path
 
-All Zigbee commands flow through one broadcast channel and one active WebSocket writer.
+Light commands use a broadcast channel and, while connected, a single WebSocket writer. The writer sends its own bridge health probes.
 
 HTTP handlers and automation logic both publish `Z2mMessage` values onto the same channel. The WebSocket loop serialises those messages to Zigbee2MQTT, which keeps device control and automation output on one consistent path.
 

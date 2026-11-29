@@ -13,10 +13,10 @@ This graph is the source of truth for current architecture, domain rules, and li
 - [[interfaces]] defines HTTP, WebSocket, eBUS, PostgreSQL, and heating proxy contracts.
 - [[infrastructure]] records hosts, config ownership, and deployment shape.
 - [[constraints]] captures hard boundaries that should guide code changes.
-- [[plan]] tracks open operational work and the latest production data review.
-- [[reviews]] archives older production data reviews once a newer review replaces them in the plan.
-- [[tests]] records durable test specs and `@lat:` traceability anchors for high-value invariants.
-- [[tsdb-migration]] records the migration completion note and any remaining repo-local cleanup backlog.
+- [[plan]] owns open operational work and the latest aggregate production review. Its November 27 cutoff is not the date of the latest release check.
+- [[reviews]] archives dated release checks and superseded production data reviews.
+- [[tests]] records durable test specs and compiled test names for high-value invariants.
+- [[tsdb-migration]] records closure of the legacy InfluxDB migration.
 
 ## Reading order
 
@@ -24,9 +24,11 @@ Start with architecture, then jump to the subsystem or interface that matches th
 
 For most work, read [[architecture#Runtime structure]], then one of [[automations#Motion lighting automation]], [[dhw#DHW tracking model]], [[interfaces#External interfaces]], or [[tests]] when you are auditing or strengthening coverage.
 
+The November 28 plan text still describes restart bounding as proposed and litre tracking as register-only. For what is implemented, use [[dhw#Restart recovery]] and [[dhw#Draw tracking]]; for what was observed in the release, use [[reviews#Metered draw release check: 2026-11-29]]. The no-meter-pair flow ceiling and recovery during a real silent Zigbee interruption remain unverified.
+
 ## Adjacent docs
 
 Human-facing narrative stays outside this graph so each fact has one obvious home.
 
-- `README.md` is for signposting, build/deploy basics, and project framing.
+- `README.md` is the household dashboard and contributor entry point.
 - `AGENTS.md` is for agent workflow, commands, and short operational gotchas.

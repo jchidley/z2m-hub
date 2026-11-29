@@ -40,10 +40,10 @@ For Pi/Linux services, the supported long-lived secret path is systemd encrypted
 
 Most timestamps in this service are coarse event markers rather than exact physical sample times.
 
-- `multical` source data is 2s, the DHW model runs on 10s polling, and `dhw` persistence happens on state-change boundaries rather than every tick.
+- Multical source readings are roughly two seconds apart. The November database replays use ten-second rows; the hub polls on a ten-second interval. A `dhw` write records a model event, recovery or retry, not a periodic heartbeat.
 - Host clock sync, polling jitter, network delay, and write-time stamping dominate any microsecond-looking digits, so sub-second precision should not be treated as physical truth by default.
 - Do not add a sub-second contract here unless a new feature genuinely depends on timing alignment and documents what the timestamp means.
-- The shared platform rationale, plus the electricity-monitoring exception for sub-second cross-board lag work, lives in `~/github/energy-hub/lat.md/infrastructure.md#Timestamp semantics and required precision`.
+- The shared platform rationale, plus the electricity-monitoring exception for sub-second cross-board lag work, lives in the sibling `energy-hub` repository, `docs/reference/infrastructure.md` (“Timestamp semantics and required precision”).
 
 ## Restart recovery assumptions
 

@@ -1,6 +1,24 @@
 # Reviews
 
-Historical z2m-hub data reviews live here when a newer review replaces them in [[plan]].
+Dated release checks and superseded production data reviews live here. Their results apply to the builds and observation windows named, not to the current plant. [[plan]] owns the operational queue and latest aggregate review.
+
+## Metered draw release check: 2026-11-29
+
+Replaying the original water-meter, lower-probe, compressor-status and checkpoint rows in disposable PostgreSQL gave **202.2 L at 20:29:30 UTC**. The reference was the first confirmed hot lower reading at 13:44:29, not the last saved 210 L.
+
+After that reference, integrated flow measured 17.8 L; the coarse register advanced 20.0 L. These are observations of the same draw, not additive quantities. The historical API payload rendered as 202 L on the phone. This validates draw accounting, not the physical calibration to a litre.
+
+The hub restarted at 20:59:38 UTC after independently verifying space-heating compressor, non-DHW pump and auto mode. It wrote a model 4 checkpoint of 202.197 L at 20:59:39. A fresh API response and the live 320 px dashboard both showed the recovered estimate. Between meter polls the API can briefly serve the dated last reading once the last sample exceeds 25 seconds; it does not restart the balance just because a phone poll fell there.
+
+Only the hub binary changed. Prior binary location recorded on that date: `/var/backups/z2m-hub/20261129T205913Z-measured-draw/z2m-hub`.
+
+## Gap reporting release check: 2026-11-28
+
+Both patched services started on pi5data. The hub reported unknown and saved one NULL marker; the scheduler's latest-row query selected it rather than the previous 220 L estimate.
+
+The scheduler started at 22:39:16 UTC and remained disabled, as configured. The hub started at 22:39:33 UTC after the natural charge ended. Its 220 L capacity and config were unchanged, meter telemetry continued, and the Zigbee bridge came online. One transient charge-status read was unavailable and subsequent polls recovered. No charge was forced; the bounded November replay and post-gap crossover recovery were verified in disposable database tests, not forced in production.
+
+Rollback paths recorded on that date: `/var/backups/adaptive-heating-mvp/20261128T223839Z-dhw-gap/` and `/var/backups/z2m-hub/20261128T223925Z-dhw-gap/`. That release required paired rollback while the older scheduler could consume a NULL marker. This was not a standing rollback procedure.
 
 ## 2026-05-23 13:14 BST Data Review
 

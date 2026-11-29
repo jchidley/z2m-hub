@@ -15,7 +15,7 @@ The deployed system spans a few fixed LAN nodes with clear ownership boundaries.
 - `emondhw` (`10.0.1.46`) publishes Multical DHW heat-meter data
 - the router provides local DNS and DHCP under the `chidley.home` domain
 
-The desired steady state is PostgreSQL-first, and that is now the live state on `pi5data` after the 2026-04-23 shared TSDB shutdown.
+PostgreSQL/TimescaleDB is the hub’s database. The April shutdown retired the legacy InfluxDB path, not TimescaleDB; see [[tsdb-migration]].
 
 The dashboard is intended to be reached as `http://10.0.1.230:3030` because some Android clients do not append the LAN search domain reliably.
 
@@ -23,7 +23,7 @@ The dashboard is intended to be reached as `http://10.0.1.230:3030` because some
 
 Runtime configuration is intentionally small and split between code constants and one TOML file.
 
-`/etc/z2m-hub.toml` is loaded at startup with built-in defaults as fallback. That file carries DHW model parameters and a `[database]` section for the PostgreSQL connection (host, port, dbname, user). Network endpoints, HTTP port, light lists, and motion thresholds remain code constants.
+`/etc/z2m-hub.toml` is loaded at startup with built-in defaults as fallback. That file carries DHW model parameters and a `[database]` section for the PostgreSQL connection (host, port, dbname, user). The PostgreSQL host and port are configurable. The Zigbee and heating-service URLs, eBUS address, dashboard port, light lists and motion thresholds are code constants.
 
 ## Secret management
 
@@ -31,7 +31,7 @@ Secrets follow device class and trust boundary.
 
 Pi/Linux services hold stronger runtime secrets and must use systemd encrypted credentials via `systemd-creds encrypt` + `LoadCredentialEncrypted=`. Do not store secrets in TOML, pass them on command lines, check them into the repo, or use `LoadCredential=` from plaintext files.
 
-Dev/test may use one-shot `ak`-sourced environment injection on the trusted machine only, e.g. `PGPASSWORD=$(ak get timescaledb) cargo run`. This is a local operator convenience for verification, not a production secret-distribution mechanism.
+On the trusted development machine, use the approved credential helper only inside the consuming command. Starting the hub is not an isolated test: its defaults point at household services. The database tests use a separate disposable loopback fixture.
 
 MCUs should prefer a gateway pattern via MQTT or a Pi-owned API and should not hold database or cloud secrets unless unavoidable. Any device that must access PostgreSQL, MQTT, or another backend directly gets its own least-privilege credential. Assume MCU secrets may be extractable, so use per-device rotation and revocation.
 
@@ -42,19 +42,13 @@ For z2m-hub specifically, the PostgreSQL password is the only runtime secret the
 Password resolution order in [[src/main.rs#DatabaseConfig]]:
 
 1. **systemd credential** — `$CREDENTIALS_DIRECTORY/pgpassword`, decrypted at runtime by systemd from the encrypted blob at `/etc/z2m-hub/pgpassword.encrypted`. This is the production path.
-2. **`PGPASSWORD` env var** — for trusted dev/test-machine use: `PGPASSWORD=$(ak get timescaledb) cargo run`
+2. **`PGPASSWORD` environment variable** — fallback for trusted development use.
 
 No plaintext password fields exist in the config struct.
 
-Provisioning on pi5data (one-time):
+For production, provision an encrypted systemd credential and configure `LoadCredentialEncrypted=pgpassword:/etc/z2m-hub/pgpassword.encrypted`. The Rust service reads the file systemd makes available at startup; it does not provision the credential or verify how it was encrypted.
 
-```bash
-ak get timescaledb | ssh pi5data "sudo systemd-creds encrypt --name=pgpassword - /etc/z2m-hub/pgpassword.encrypted"
-```
-
-The systemd unit uses `LoadCredentialEncrypted=pgpassword:/etc/z2m-hub/pgpassword.encrypted` to decrypt it into a private tmpfs at service start. The secret never appears in env, process listings, or normal config files.
-
-To rotate: re-run the encrypt command with the new password and restart the service.
+Replacing the blob redistributes a credential; it does not change the PostgreSQL role password. Coordinate rotation with the database owner and other consumers. Apply the same DHW-idle check to a credential-related restart as to a binary release.
 
 ## Device roles
 
@@ -65,18 +59,20 @@ Important named devices are:
 - motion sensors: `landing_motion`, `hall_motion`
 - motion-linked lights: `landing`, `hall`
 - dashboard-only light: `top_landing`
-- tracked-but-not-dashboarded examples: room temperature sensors plus `washing_machine`, `plusnet_router`, and `pi4_router` smart plugs
+- other slashless device reports, such as room temperature readings, are cached but have no lighting rule
 
-The service can cache any retained Zigbee topic, but only the named lights and motion sensors currently drive behaviour.
+The hub caches slashless device topics, both retained and live. Only the named lights and motion sensors participate in the lighting rules; other device messages can still establish that the connection is active.
 
 ## Build and deploy path
 
 The project is cross-compiled on x86_64 and deployed as a single ARM64 binary.
 
-Build with `cargo build --release --target aarch64-unknown-linux-gnu`. Deploy by copying `target/aarch64-unknown-linux-gnu/release/z2m-hub` to `pi5data`, moving it to `/usr/local/bin/z2m-hub`, and restarting the `z2m-hub` systemd service.
+Build from the checkout root with `cargo build --release --target aarch64-unknown-linux-gnu`. The installed binary is `/usr/local/bin/z2m-hub`; replacing it does not install TOML, credentials or a service unit.
+
+For an authorized release, stage and verify the ARM64 binary and preserve the prior binary first. **Immediately before restart**, independently read the compressor status, pump state and DHW mode. If DHW is charging, a read fails, or the signals disagree, leave the running service alone. After restart, verify the running binary, service and dashboard. See [[reviews#Metered draw release check: 2026-11-29]] for a dated example.
 
 ## Reference submodule
 
 The Zigbee2MQTT source tree is vendored as a reference, not as a build dependency.
 
-`vendor/zigbee2mqtt` is pinned to tag `2.9.1` and exists so protocol details can be checked locally when the WebSocket API or bridge behaviour needs to be confirmed.
+`vendor/zigbee2mqtt` is a reference submodule pinned by Git commit. Its source is available after submodule initialization; building the hub does not require it.

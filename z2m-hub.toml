@@ -5,7 +5,7 @@
 full_litres = 220.0
 # T1 decay rate in standby (°C per hour), measured σ=0.02 over 20 observations
 t1_decay_rate = 0.25
-# Below this T1, capacity starts scaling down (water is lukewarm)
+# Mark standby below this effective T1; cooling alone does not subtract litres
 reduced_t1 = 42.0
 # HwcStorage crash threshold during draw (°C drop)
 hwc_crash_threshold = 5.0
@@ -30,4 +30,4 @@ dbname = "energy"
 user = "energy"
 # Password resolved at runtime (no secrets in this file):
 # 1. systemd credential: $CREDENTIALS_DIRECTORY/pgpassword (production)
-# 2. PGPASSWORD env var: PGPASSWORD=$(ak get timescaledb) cargo run (dev)
+# 2. PGPASSWORD environment variable (trusted development use only)

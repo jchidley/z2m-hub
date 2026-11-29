@@ -24,9 +24,9 @@ The dashboard controls `landing`, `hall`, and `top_landing`, while motion automa
 
 ## Illuminance gating
 
-Illuminance is sampled only while the motion lights are off so the automation does not learn its own light output.
+The hub updates cached illuminance only while the motion timer is idle. It does not check whether someone has switched a light on manually.
 
-The cached lux value updates only when the motion timer is idle. This avoids the switched-on lights raising measured lux by roughly 5–6 lx and preventing later triggers during the same occupancy period.
+An active timer keeps the earlier lux reading so light from the lamps does not prevent a timer reset. If a sensor has never supplied a lux reading, the rule assumes 0 lx; it can trigger without a measurement of darkness.
 
 ## Manual override suppression
 

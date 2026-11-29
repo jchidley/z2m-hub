@@ -44,10 +44,9 @@ A charge that ends before crossover is interpreted through the temperature gap b
 
 The model compares `gap = t1_now - hwc_now` against config thresholds:
 
-- `gap < gap_dissolved` means the thermocline is effectively dissolved, so credit the inferred refill
-- `gap > gap_sharp` means the thermocline stayed sharp, so keep the previous remaining litres
+- `gap <= gap_dissolved` means the thermocline is effectively dissolved, so credit the inferred refill
+- `gap >= gap_sharp` means the thermocline stayed sharp, so keep the previous remaining litres
 - gaps between those thresholds interpolate between unchanged and the inferred refill
-- the equality boundaries stay on the interpolation path, so exact `gap_dissolved` and `gap_sharp` do not take the strict outer branches
 
 Without crossover the state is partial. Gap-based credit uses the earlier 177 L inflection estimate (or the selected capacity if lower); it never reduces a higher prior estimate. Credit only on a hot endpoint (outlet ≥44°C, lower ≥40°C), with no draw/step during the cycle or overlapping completion. Retain the register/flow reconciliation across a partial credit; never erase the coincident draw. No-crossover credits require a previously known estimate; they cannot establish a point after a gap. Gap-based partial-charge credit is not a full reference.
 
@@ -63,13 +62,13 @@ During an active draw (> `draw_flow_min`), a lower-probe drop beyond `hwc_crash_
 
 The model cools the effective top temperature over time without deleting litres from the tank.
 
-`effective_t1` falls using `t1_decay_rate` from config. When the effective top temperature drops below `reduced_t1`, the UI should treat the water as cooler, but the litres estimate still reflects water volume rather than comfort temperature.
+`effective_t1` falls using `t1_decay_rate` from config. On idle ticks, falling below `reduced_t1` or reaching two hours after charge end sets the model state to standby; neither subtracts litres. The phone shows the meter outlet and lower probe temperatures, not this calculated temperature.
 
 ## Capacity autoload and persistence
 
 Configured capacity can be upgraded at startup from a recommended database value and the live estimate is written back after updates.
 
-`z2m-hub.toml` provides defaults and sane bounds. At startup, the service loads `recommended_full_litres` from the `dhw_capacity` table in PostgreSQL, takes the max of config and recommended values when the recommendation is sane, and writes the current estimate back to the `dhw` table when live DHW state changes require persistence. Charge completion and draw end each request a write. Model 4 writes a changed flow/temperature balance, a register advance or draw end. Missing lower temperature and its derived hot flag are NULL, not a measurement. An unchanged idle sample does not write, even when the tank is partially drawn. A failed checkpoint write is retried. At startup and when a numeric estimate is invalidated, write an authoritative row with NULL litres instead of a numeric checkpoint. Bounds are not written as point estimates.
+`z2m-hub.toml` provides defaults and sane bounds. At startup, the service loads `recommended_full_litres` from the `dhw_capacity` table in PostgreSQL, takes the max of config and recommended values when the recommendation is sane, and writes the current estimate back to the `dhw` table when live DHW state changes require persistence. Charge completion and draw end each request a write. Model 4 writes a changed flow/temperature balance, a register advance or draw end. Missing lower temperature and its derived hot flag are NULL, not a measurement. An unchanged idle sample does not write, even when the tank is partially drawn. A failed checkpoint write is retried. Startup and loss of a known point request a checkpoint. If the estimate is still unknown or a range when written, the row has NULL litres; if independent recovery has already established a point, the row is numeric. Bounds are not written as point estimates.
 
 The configured full capacity is 220 L for a verified full charge near 45°C to a 40°C outlet cutoff; see [[dhw-capacity]]. Raising the capacity from 177 L does not increase the saved amount. The deployed 220 L rollout preserved 147.001 L under the previous startup logic; this is a historical result, not proof of zero draw across an interruption.
 
@@ -79,7 +78,7 @@ The runtime contract is one-way and defensive: a sane database recommendation ma
 
 The saved-row restart path reports a range or unknown, never a point. Independently, [[dhw#Hot lower-cylinder reference]] can establish a new temperature-based estimate.
 
-Only the newest `dhw` row (up to 24 hours old) is considered. A NULL marker is authoritative. A usable saved amount is capped at the selected capacity, not rescaled. The first fresh snapshot is the recovery endpoint, not an anchor stamped onto the old estimate.
+Only the newest `dhw` row (up to 24 hours old) is considered. A NULL marker is authoritative. A usable saved amount is capped at the selected capacity, not rescaled. The saved-row check runs on the first poll only, and requires a fresh meter reading, known idle pump status and a usable lower temperature. It does not retry this check at the first later good poll. Independent hot-reference recovery can still run.
 
 A numeric row stores write time, T1 and storage, but no meter sample timestamp or serial number. For the single configured Multical stream, infer a bracket only when the register is unchanged across continuous samples from at least 35 seconds before the saved write (covering recent sample age and write delay) through the first fresh startup reading. Require no meter gaps over 15 seconds. Missing values, a backward register, a measured advance, or an unbracketed point are not eligible.
 
@@ -87,7 +86,11 @@ Check heat separately: require recognized non-DHW `Statuscode` and storage histo
 
 An unchanged register supports `[max(0, saved − 10), saved]` litres relative to the saved model estimate. A positive measured advance leaves uncertainty at both ends of the quantized register (a full step can mean roughly 0–20 L of draw), so this path does not display a range after an advance. The dashboard shows at most a 10 L-wide approximate range as of the meter sample, not a promise about water drawn after it. Once flow is observed or the register advances, the temperatures no longer support the range, a charge starts, or inputs break continuity, report unknown. The range is not restored across a second restart with only an invalidation marker available.
 
-The dashboard and scheduler never receive a midpoint or an implied zero. `GET /api/hot-water` has NULL `remaining_litres` for a range or unknown, and a separate display-only `remaining_litres_range` for a bound. The scheduler reads the newest database row (including NULL) and retains its independent temperature triggers. Until the hub can actually write the marker, a separate scheduler can still see an older eligible numeric row. A tracked crossover completion or an independently verified hot lower-cylinder reference can restore a point estimate.
+**Known range defect:** the running hub checks outlet temperature on the final meter row of each poll, but can miss an intervening cold row if flow and register stay flat and the outlet warms again. The requirement above applies to all observed rows. This defect concerns a restart range, not the running balance from a known point.
+
+`GET /api/hot-water` returns NULL live litres for a range or unknown, never a midpoint or implied zero. A supported range uses `remaining_litres_range`. If neither is available, the phone may still show a dated historical reading. See [[interfaces#HTTP API]].
+
+Vaillant owns DHW scheduling; the space-heating trial does not use the litre estimate to start a charge. The NULL marker matters to any consumer of the table: read the latest row before checking for NULL. A failed write can leave an older numeric row visible. The November 28 release note below refers to the older scheduler.
 
 ## Restart gap requirement
 
@@ -103,18 +106,8 @@ The no-meter-pair fallback remains disabled: no validated tap-side flow ceiling 
 
 ## Gap reporting release check: 2026-11-28
 
-Both patched services started on pi5data. The hub reported unknown and saved one NULL marker; the scheduler's latest-row query selected it rather than the previous 220 L estimate.
-
-The scheduler started at 22:39:16 UTC and remained disabled, as configured. The hub started at 22:39:33 UTC after the natural charge ended. Its 220 L capacity and config were unchanged, meter telemetry continued, and the Zigbee bridge came online. One transient charge-status read was unavailable and subsequent polls recovered. No charge was forced; the bounded November replay and post-gap crossover recovery were verified in disposable database tests, not forced in production.
-
-Backups on pi5data: `/var/backups/adaptive-heating-mvp/20261128T223839Z-dhw-gap/` and `/var/backups/z2m-hub/20261128T223925Z-dhw-gap/`. Do not roll either service back on its own while a NULL marker can be consumed by the older implementation.
+See [[reviews#Gap reporting release check: 2026-11-28]] for the observed NULL checkpoint and the then-disabled scheduler.
 
 ## Metered draw release check: 2026-11-29
 
-Replaying the original water-meter, lower-probe, compressor-status and checkpoint rows in disposable PostgreSQL gave **202.2 L at 20:29:30 UTC**. The reference was the first confirmed hot lower reading at 13:44:29, not the last saved 210 L.
-
-After that reference, integrated flow measured 17.8 L; the coarse register advanced 20.0 L. These are observations of the same draw, not additive quantities. The historical API payload rendered as 202 L on the phone. This validates draw accounting, not the physical calibration to a litre.
-
-The hub restarted at 20:59:38 UTC after independently verifying space-heating compressor, non-DHW pump and auto mode. It wrote a model 4 checkpoint of 202.197 L at 20:59:39. A fresh API response and the live 320 px dashboard both showed the recovered estimate. Between meter polls the API can briefly serve the dated last reading once the last sample exceeds 25 seconds; it does not restart the balance just because a phone poll fell there.
-
-Only the hub binary changed. Prior binary on pi5data: `/var/backups/z2m-hub/20261129T205913Z-measured-draw/z2m-hub`.
+See [[reviews#Metered draw release check: 2026-11-29]] for the original meter replay, gated hub restart and phone reading.

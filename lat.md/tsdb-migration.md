@@ -1,27 +1,5 @@
 # TSDB Migration
 
-This file keeps only the current migration state, the actions still required to complete migration, and the repo-local backlog that remains once migration is complete.
+The hub cut over to PostgreSQL in `e911669`. The platform owner recorded retirement of the legacy InfluxDB services on 23 April 2026. TimescaleDB was not retired; no hub migration step remains open.
 
-## Current state
-
-The repo-local runtime cutover is complete, and the shared platform shutdown is complete too.
-
-z2m-hub already runs PostgreSQL-first in production and has no remaining repo-local alternative TSDB runtime path.
-
-## Actions required to complete migration
-
-No migration-critical actions remain.
-
-## New work backlog once migration is done
-
-These are repo-local cleanup items that can still happen after the completed shared shutdown.
-
-1. Retire this file or reduce it to a short backlink once no closure note still needs to live here.
-2. If `[[tsdb-migration]]` stops being a first-class node, replace or remove the backlink from [[lat#Knowledge map]].
-
-Stable PostgreSQL-first behaviour lives in:
-- [[architecture#Runtime structure]]
-- [[interfaces#PostgreSQL read and write contract]]
-- [[dhw#Capacity autoload and persistence]] and [[dhw#Restart recovery]]
-- [[infrastructure#Deployment and configuration]] and [[infrastructure#Secret management]]
-- [[tests#PostgreSQL interface]] and [[tests#Real PostgreSQL integration]]
+For the shared shutdown record, see `docs/reference/tsdb-migration.md` in the sibling `energy-hub` repository (reviewed at `714c8a5`). For current behaviour, see [[interfaces#PostgreSQL read and write contract]], [[dhw#Restart recovery]] and [[infrastructure#Secret management]]. Operational availability belongs in [[plan]], not in the closed migration.

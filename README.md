@@ -4,17 +4,9 @@ Rust server for home automation. Connects to Zigbee2MQTT via WebSocket and a Vai
 
 ## Quick Start
 
-```bash
-# Build for Raspberry Pi 5
-cargo build --release --target aarch64-unknown-linux-gnu
+On the household LAN, open **[the dashboard](http://10.0.1.230:3030/)** in a browser. The hot-water card appears first. Opening the page reads status; it does not start a heating trial or request a charge.
 
-# Deploy
-scp target/aarch64-unknown-linux-gnu/release/z2m-hub jack@pi5data:/tmp/z2m-hub
-ssh jack@pi5data 'sudo mv /tmp/z2m-hub /usr/local/bin/z2m-hub && sudo systemctl restart z2m-hub'
-
-# Dashboard
-open http://10.0.1.230:3030
-```
+For a local build check, run `cargo check --locked` from the repository root in Bash with Rust and Cargo installed. Building for the Pi also requires the `aarch64-unknown-linux-gnu` Rust target and a compatible GNU linker. Deployment is a separate operation; see [Build and deploy path](lat.md/infrastructure.md#build-and-deploy-path).
 
 ## What It Does
 
@@ -22,7 +14,8 @@ open http://10.0.1.230:3030
 - **Hot water gauge**: A physics-based DHW model estimates remaining usable hot water.
 - **DHW boost**: One tap requests a charge cycle from the heat pump via eBUS.
 - **Light toggles**: The dashboard controls hall, landing, and top landing switches.
-- **Heating proxy**: The dashboard forwards heating mode controls to a separate LAN service.
+- **Room comfort**: Household members can record how a room felt; this is feedback, not a thermostat setting.
+- **Space heating**: The dashboard forwards preview, trial-start and hand-back requests to the separate controller. The VRC 700 still controls the heat pump.
 
 ## Documentation
 
@@ -38,7 +31,7 @@ open http://10.0.1.230:3030
 
 For Symphony-style agent runs, use an isolated issue workspace instead of the main checkout.
 
-When docs and code disagree, code wins. When multiple docs could carry the same current-state fact, prefer `lat.md/` as the authoritative home.
+Use [the plan](lat.md/plan.md) for the operational queue and latest aggregate review. The graph defines the intended behaviour; code shows what this revision implements. If they disagree, record the discrepancy rather than silently changing the requirement.
 
 ## About This Code
 

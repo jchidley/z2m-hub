@@ -78,6 +78,15 @@ The deployed restart path preserves absolute litres across a calibration change.
 
 Use [[dhw#Restart gap requirement]] for the proposed range-or-unknown rule and the short- and long-gap examples.
 
+### Open: Close DHW and hand-back audit regressions
+
+Close reproduced DHW range/cap and heating hand-back reporting gaps with boundary-level regressions; these are unverified runtime fixes, not deployed changes.
+
+- In the live restart-range poll, enforce the outlet-temperature rule on every observed row; an intermediate 38°C row currently leaves a later 45°C endpoint able to preserve a 147–157 L range. Assert the live API range, not only display text.
+- Preserve the lower-probe thermal cap across intermediate meter rows; a probe-cap condition can currently be lost before the final row. Add a multi-row regression at the cap boundary.
+- Treat incomplete heating hand-back receipts as unconfirmed, not verified; cover bare success, wrong action, complete receipt, and controller-reported failure in the browser. On ambiguity, read status without resending an actuator command.
+- Decide and test intended low-flow cold-delivery behaviour before changing thermal caps; current warm-inlet calibration does not guarantee cold-inlet delivery.
+
 ### Open: Investigate PostgreSQL Connection-Error Bursts
 
 Failures recurred, with missing Multical telemetry during major bursts (18h10m on June 19, 8h38m on August 2, 7h59m on October 18).
