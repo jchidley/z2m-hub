@@ -566,9 +566,9 @@ A valid six-field Status01 response ending in `;hwc` must be recognised as activ
 
 The DHW status snapshot must still report charging when `HwcSFMode` is `load` even if the Status01 pump-state suffix is something else.
 
-### Malformed Status01 falls back to zero return temperature
+### Unavailable circuit temperatures are not zero
 
-If Status01 does not contain a parseable return-temperature field, the parsed return temperature must fall back to `0.0` rather than failing the handler.
+Missing or invalid flow and return readings are null independently. The phone shows the circuit line only when Status01 confirms the pump is in DHW mode, not for a load request alone.
 
 ### Storage helper rejects unusable readings
 

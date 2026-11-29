@@ -10,7 +10,7 @@ z2m-hub is defined by a small set of LAN protocols: HTTP for the dashboard, WebS
 
 The embedded dashboard and any LAN clients use the axum routes registered by the server.
 
-On the phone, the hot-water reading and manual Boost button come first, followed by the light switches, room comfort form, and space-heating controls. Boost status stays on the button; probe temperatures remain available through the status API.
+On the phone, the hot-water reading and manual Boost button come first, followed by the light switches, room comfort form, and space-heating controls. Boost status stays on the button; the hot-water card also shows top (outlet) and bottom (lower cylinder probe) temperatures, with circuit flow and return only when the pump reports DHW mode.
 
 Key endpoints are:
 
@@ -25,7 +25,7 @@ The light toggle API is optimistic: it returns the intended new state before Zig
 
 `GET /api/hot-water` returns a numeric `remaining_litres` (including a genuine zero) only for a known estimate with usable inputs. A measured restart range has NULL `remaining_litres` and a display-only `remaining_litres_range: {min, max}`; without a supported range both are null. In both cases `charge_state` is `"unknown"` and `effective_t1`, `t1` and `crossover_achieved` are null. `multical_stale`, `storage_unavailable` and `charge_status_unavailable` independently describe the inputs; `hwc_storage` and the last observed Multical timestamp remain available when measured. The phone preserves a range rather than inventing a point.
 
-The phone shows the latest quantity and the age of its source reading, e.g. **210 L · updated 2 min ago**. Current, range and display-only `last_known_estimate` readings use their meter sample time, not the HTTP poll time or `hot_reference_at`. The phone keeps the last displayed reading across a failed poll or reload and continues to age it. Without a reading it shows **No estimate yet**. This display history never enters the estimator, ledger or boost controls.
+The phone shows the latest quantity and the age of its source reading, e.g. **210 L · updated 2 min ago**. Current, range and display-only `last_known_estimate` readings use their meter sample time, not the HTTP poll time or `hot_reference_at`. The phone keeps the last displayed reading across a failed poll or reload and continues to age it. With neither a current nor recent in-memory estimate, the API can supply a display-only `last_recorded_estimate` from the latest numeric model checkpoint, dated by its original database write time (not a meter timestamp). Without any reading it shows **No estimate yet**. This display history never enters the estimator, ledger or boost controls.
 
 The separate `GET /api/dhw/status` endpoint returns null for unavailable `t1_hot` or `cylinder_temp` and retains a boolean `charging` for the boost UI: only a valid positive yields `true`. Boost and heating controls are unchanged.
 

@@ -512,6 +512,11 @@ async fn main() {
 
 // ── HTTP handlers ───────────────────────────────────────────────────────────
 
+// A recorded estimate is display history, not a new meter sample or a restart baseline.
+const PHONE_CHECKPOINT_QUERY: &str = "SELECT remaining_litres::float8, time FROM dhw
+    WHERE time <= now() AND model_version IN (2,3) AND remaining_litres >= 0
+    AND remaining_litres < 'Infinity'::float8 ORDER BY time DESC LIMIT 1";
+
 async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value> {
     let dhw = state.dhw_state.lock().await;
     let multical_stale = dhw.multical_stale
@@ -535,7 +540,8 @@ async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value>
                 && age <= chrono::TimeDelta::minutes(30)
         })
         .map(|(at, litres)| serde_json::json!({"litres":litres,"sample_at":at.to_rfc3339()}));
-    Json(serde_json::json!({
+    let need_checkpoint = estimate_unknown && range.is_none() && previous.is_none();
+    let mut view = serde_json::json!({
         "last_known_estimate":previous,
         "remaining_litres": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.remaining) },
         "remaining_litres_range": range,
@@ -551,7 +557,19 @@ async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value>
         "multical_stale": multical_stale,
         "timestamp": if dhw.multical_timestamp.is_empty() { serde_json::Value::Null } else { serde_json::json!(dhw.multical_timestamp) },
         "ok": true
-    }))
+    });
+    drop(dhw);
+    if need_checkpoint {
+        if let Ok((litres, at)) =
+            tokio::time::timeout(IO_TIMEOUT, state.pg.query_f64(PHONE_CHECKPOINT_QUERY)).await
+        {
+            if !at.is_empty() && litres.is_finite() && litres >= 0.0 {
+                view["last_recorded_estimate"] =
+                    serde_json::json!({"litres":litres,"recorded_at":at});
+            }
+        }
+    }
+    Json(view)
 }
 
 /// Query PostgreSQL for a single f64 value. Returns `(0.0, "")` on any error
@@ -694,16 +712,14 @@ fn classify_charge_status(sfmode: Option<&str>, status: Option<&str>) -> ChargeS
     }
 }
 
-fn parse_status01(status: &str, sfmode: &str) -> (bool, f64) {
-    // The live boost/status UI retains its boolean; tracking uses all three states.
-    let charging = classify_charge_status(Some(sfmode), Some(status)) == ChargeStatus::Active;
-    let return_temp = status
-        .split(';')
-        .nth(1)
-        .unwrap_or("0")
-        .parse()
-        .unwrap_or(0.0);
-    (charging, return_temp)
+fn circuit_temps(status: &str) -> (Option<StorageTemp>, Option<StorageTemp>) {
+    let fields: Vec<_> = status.trim().split(';').collect();
+    match fields.as_slice() {
+        [flow, ret, _, _, _, "on" | "off" | "overrun" | "hwc"] => {
+            (StorageTemp::parse(flow), StorageTemp::parse(ret))
+        }
+        _ => (None, None),
+    }
 }
 
 async fn api_dhw_boost(State(_state): State<AppState>) -> Json<serde_json::Value> {
@@ -731,7 +747,10 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
     let status = ebusd_command("read -f -c hmu Status01")
         .await
         .unwrap_or_default();
-    let (charging, return_temp) = parse_status01(&status, &sfmode);
+    let charging = classify_charge_status(Some(&sfmode), Some(&status)) == ChargeStatus::Active;
+    // A load request alone is not evidence the circuit is delivering heat to the tank.
+    let dhw_circuit_active = classify_charge_status(None, Some(&status)) == ChargeStatus::Active;
+    let (flow_temp, return_temp) = circuit_temps(&status);
     let target_temp: f64 = ebusd_command("read -f -c 700 HwcTempDesired")
         .await
         .unwrap_or_default()
@@ -750,6 +769,8 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
         "sfmode": sfmode,
         "t1_hot": (!t1_ts.is_empty()).then_some(t1),
         "cylinder_temp": cylinder_temp,
+        "dhw_circuit_active": dhw_circuit_active,
+        "flow_temp": flow_temp,
         "return_temp": return_temp,
         "target_temp": target_temp
     }))
@@ -792,6 +813,7 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
 
   /* Hot water */
   .litres { font-size: 36px; font-weight: 700; }
+  .water-temps { margin-top: 5px; color: #bbb; font-size: 15px; }
   .hw-age { color: #aaa; font-size: 16px; white-space: nowrap; }
 
   /* Lights */
@@ -910,6 +932,8 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
   <div class="section">
     <h2>Hot water</h2>
     <p><span class="litres" id="litres">—</span><span class="hw-age" id="hw-age"></span></p>
+    <p class="water-temps" id="tank-temps">Top — · Bottom —</p>
+    <p class="water-temps" id="circuit-temps" hidden></p>
     <button class="boost-btn" id="boost-btn" onclick="boostDhw()">Boost</button>
   </div>
 
@@ -978,8 +1002,9 @@ function waterReading(d) {
   const range = d.remaining_litres_range;
   if (range) return {min:range.min, max:range.max, at:Date.parse(d.timestamp)};
   const live = Number.isFinite(d.remaining_litres);
-  const litres = live ? d.remaining_litres : d.last_known_estimate?.litres;
-  return {min:litres, max:litres, at:Date.parse(live ? d.timestamp : d.last_known_estimate?.sample_at)};
+  const last = d.last_known_estimate ?? d.last_recorded_estimate;
+  const litres = live ? d.remaining_litres : last?.litres;
+  return {min:litres, max:litres, at:Date.parse(live ? d.timestamp : last?.sample_at ?? last?.recorded_at)};
 }
 function renderHotWater() {
   const amount = document.getElementById('litres'), age = document.getElementById('hw-age');
@@ -1060,11 +1085,20 @@ async function boostDhw() {
   } catch(e) { console.error(e); }
 }
 
+function showWaterTemps(d) {
+  const temp = c => Number.isFinite(c) ? c.toFixed(1) + '°C' : '—';
+  document.getElementById('tank-temps').textContent = 'Top ' + temp(d.t1_hot) + ' · Bottom ' + temp(d.cylinder_temp);
+  const circuit = document.getElementById('circuit-temps');
+  circuit.hidden = !d.dhw_circuit_active;
+  circuit.textContent = circuit.hidden ? '' : 'Flow ' + temp(d.flow_temp) + ' · Return ' + temp(d.return_temp);
+}
+
 async function updateDhwStatus() {
   try {
     const r = await fetch('/api/dhw/status');
     const d = await r.json();
-    if (!d.ok) return;
+    if (!r.ok || !d.ok) throw new Error('DHW status unavailable');
+    showWaterTemps(d);
     const btn = document.getElementById('boost-btn');
     if (d.charging) {
       btn.textContent = 'Boosting…';
@@ -1073,7 +1107,7 @@ async function updateDhwStatus() {
       btn.textContent = 'Boost';
       btn.className = 'boost-btn';
     }
-  } catch(e) { console.error(e); }
+  } catch(e) { showWaterTemps({}); console.error(e); }
 }
 
 // ── Heating MVP ──
@@ -3225,28 +3259,43 @@ gap_dissolved = 2.0
     // @lat: [[tests#eBUS interface#Status01 hwc suffix marks charging]]
     #[test]
     fn status01_hwc_suffix_marks_charging() {
-        let (charging, return_temp) = parse_status01("50.0;37.5;8.0;55.0;49.0;hwc", "auto");
-
-        assert!(charging);
-        assert_eq!(return_temp, 37.5);
+        let status = "50.0;37.5;8.0;55.0;49.0;hwc";
+        assert_eq!(
+            classify_charge_status(Some("auto"), Some(status)),
+            ChargeStatus::Active
+        );
+        assert_eq!(
+            circuit_temps(status),
+            (Some(StorageTemp(50.0)), Some(StorageTemp(37.5)))
+        );
     }
 
     // @lat: [[tests#eBUS interface#Sfmode load marks charging without hwc suffix]]
     #[test]
     fn sfmode_load_marks_charging_without_hwc_suffix() {
-        let (charging, return_temp) = parse_status01("50.0;36.0;8.0;55.0;49.0;off", "load");
-
-        assert!(charging);
-        assert_eq!(return_temp, 36.0);
+        let status = "50.0;36.0;8.0;55.0;49.0;off";
+        assert_eq!(
+            classify_charge_status(Some("load"), Some(status)),
+            ChargeStatus::Active
+        );
+        assert_eq!(
+            circuit_temps(status),
+            (Some(StorageTemp(50.0)), Some(StorageTemp(36.0)))
+        );
     }
 
-    // @lat: [[tests#eBUS interface#Malformed Status01 falls back to zero return temperature]]
+    // @lat: [[tests#eBUS interface#Unavailable circuit temperatures are not zero]]
     #[test]
-    fn malformed_status01_falls_back_to_zero_return_temperature() {
-        let (charging, return_temp) = parse_status01("garbage", "auto");
-
-        assert!(!charging);
-        assert_eq!(return_temp, 0.0);
+    fn unavailable_circuit_temperatures_are_not_zero() {
+        assert_eq!(circuit_temps("garbage"), (None, None));
+        assert_eq!(
+            circuit_temps("-;44.5;-;-;-;hwc"),
+            (None, Some(StorageTemp(44.5)))
+        );
+        assert_eq!(
+            circuit_temps("46;NaN;-;-;-;hwc"),
+            (Some(StorageTemp(46.)), None)
+        );
     }
 
     // @lat: [[tests#eBUS interface#eBUS command sends one newline-terminated request and trims the reply]]
@@ -4649,6 +4698,24 @@ gap_dissolved = 2.0
         assert!(view["last_known_estimate"].is_null());
     }
 
+    #[tokio::test]
+    async fn fresh_phone_after_restart_sees_dated_checkpoint_not_live_litres() {
+        let at = "2026-11-29T16:13:28Z";
+        let state = test_app_state(Arc::new(FakePg::default().with_query_result(
+            PHONE_CHECKPOINT_QUERY,
+            210.,
+            at,
+        )));
+        state.dhw_state.lock().await.quantity = Quantity::Unknown;
+        let Json(view) = api_hot_water(State(state)).await;
+        assert!(view["remaining_litres"].is_null());
+        assert!(view["last_known_estimate"].is_null());
+        assert_eq!(
+            view["last_recorded_estimate"],
+            serde_json::json!({"litres":210., "recorded_at":at})
+        );
+    }
+
     // @lat: [[tests#HTTP API#DHW boost returns ok true only for done]]
     #[tokio::test]
     async fn dhw_boost_returns_ok_true_only_for_done() {
@@ -4716,7 +4783,7 @@ gap_dissolved = 2.0
             ("read -f -c 700 HwcSFMode".to_string(), "load".to_string()),
             (
                 "read -f -c hmu Status01".to_string(),
-                "55.0;38.5;10.0;60.0;48.2;off".to_string(),
+                "55.0;38.5;10.0;60.0;48.2;hwc".to_string(),
             ),
             (
                 "read -f -c 700 HwcTempDesired".to_string(),
@@ -4742,6 +4809,8 @@ gap_dissolved = 2.0
         assert_eq!(resp["sfmode"], serde_json::json!("load"));
         assert_eq!(resp["t1_hot"], serde_json::json!(12.75));
         assert_eq!(resp["cylinder_temp"], serde_json::json!(47.25));
+        assert_eq!(resp["flow_temp"], serde_json::json!(55.0));
+        assert_eq!(resp["dhw_circuit_active"], true);
         assert_eq!(resp["return_temp"], serde_json::json!(38.5));
         assert_eq!(resp["target_temp"], serde_json::json!(52.0));
         assert_eq!(
@@ -4773,7 +4842,9 @@ gap_dissolved = 2.0
                 "sfmode": "",
                 "t1_hot": null,
                 "cylinder_temp": null,
-                "return_temp": 0.0,
+                "dhw_circuit_active": false,
+                "flow_temp": null,
+                "return_temp": null,
                 "target_temp": 0.0,
             })
         );
@@ -4813,6 +4884,8 @@ gap_dissolved = 2.0
         assert_eq!(resp["charging"], serde_json::json!(false));
         assert_eq!(resp["sfmode"], serde_json::json!("auto"));
         assert_eq!(resp["t1_hot"], serde_json::json!(12.75));
+        assert_eq!(resp["flow_temp"], serde_json::json!(55.0));
+        assert_eq!(resp["dhw_circuit_active"], false);
         assert_eq!(resp["return_temp"], serde_json::json!(38.5));
         assert_eq!(resp["target_temp"], serde_json::json!(0.0));
         assert!(resp["cylinder_temp"].is_null());
