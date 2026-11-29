@@ -1,13 +1,26 @@
-//! Independent thermal full reference: date the hot plateau, then debit the meter.
-//! Never use query start, process startup, or a later equally-hot poll as a refill.
-use super::{dhw_gap::MeterSample, plausible_water_temp};
+//! Date an independent full reference at the end of a charge, then replay the
+//! same draw balance used live. Neither startup nor a hot standby poll refills it.
+use crate::{dhw_draw::Balance, dhw_gap::MeterSample, plausible_water_temp, DhwConfig};
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio_postgres::GenericClient;
 
+const LOOKBACK: TimeDelta = TimeDelta::hours(24);
 const FULL_LOWER_C: f64 = 45.0;
 const HOT_OUTLET_C: f64 = 44.0;
+const OUTLET_CUTOFF_C: f64 = 40.0;
 const LOWER_CADENCE: TimeDelta = TimeDelta::seconds(60);
 const METER_CADENCE: TimeDelta = TimeDelta::seconds(25);
+// The November 29 history has a 74 s lower gap and a 124 s status gap after
+// confirmation. Bridge these short holes, not hours without heat history.
+const LOWER_GAP: TimeDelta = TimeDelta::seconds(90);
+const STATUS_GAP: TimeDelta = TimeDelta::seconds(150);
+const COMPRESSOR: &str = "Warm_Water_Compressor_active";
+const OVERRUN: &str = "Warm_Water_Overrun";
+// The 10 L register step is not exactly 10 L after float32 m³ conversion.
+const LEGACY_REGISTER_STEP: f64 = 10.02;
+
+type Lower = (DateTime<Utc>, Option<f64>);
+type Status = (DateTime<Utc>, Option<String>);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Reference {
@@ -17,304 +30,588 @@ pub(super) struct Reference {
     pub lower: f64,
 }
 
-pub(super) fn eligible(meter: MeterSample, now: DateTime<Utc>, lower: f64) -> bool {
-    meter.fresh_at(now)
-        && meter
-            .inputs()
-            .is_some_and(|(_, t, f)| t >= HOT_OUTLET_C && f == 0.)
-        && (HOT_OUTLET_C..100.).contains(&lower)
+fn non_dhw(value: &str) -> bool {
+    matches!(
+        value,
+        "Standby"
+            | "Heating_Compressor_active"
+            | "Heating_Compressor_blocked"
+            | "Heating_Compressor_shutdown"
+            | "Heating_Overrun"
+            | "Heating_Prerun"
+            | "Deicing_active"
+            | "Frost_protection"
+    )
 }
 
-// Only bridge a bracketed gap *after* a full reference was confirmed. The
-// complete meter series is independently validated below; never bridge a
-// moving register, observed flow, changing temperature, or an open-ended gap.
-fn stable_idle_bracket(meter: &[MeterSample], from: DateTime<Utc>, until: DateTime<Utc>) -> bool {
-    let left = meter.partition_point(|m| m.time <= from);
-    let right = meter.partition_point(|m| m.time < until);
-    let Some(rows) = left.checked_sub(1).and_then(|i| meter.get(i..=right)) else {
-        return false;
-    };
-    let Some(first) = rows.first() else {
-        return false;
-    };
-    let Some((volume, t1, _)) = first.inputs() else {
-        return false;
-    };
-    from - first.time <= METER_CADENCE
-        && rows.last().is_some_and(|m| m.time - until <= METER_CADENCE)
-        && rows.iter().all(|m| {
-            m.inputs().is_some_and(|(v, t, f)| {
-                v == volume && f == 0.0 && t >= HOT_OUTLET_C && (t - t1).abs() <= 0.5
-            })
-        })
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CompressorEpisode {
+    first: DateTime<Utc>,
+    last: DateTime<Utc>,
 }
 
-fn replay(
-    boundary: DateTime<Utc>,
-    lower: &[(DateTime<Utc>, Option<f64>)],
-    meter: &[MeterSample],
-    end: MeterSample,
-    live_lower: f64,
-) -> Option<Reference> {
-    let (end_v, _, _) = end.inputs()?;
-    if !eligible(end, end.time, live_lower) {
+fn completed_charge(status: &[Status], end: DateTime<Utc>) -> Option<CompressorEpisode> {
+    // A later run (even a known start without compression) invalidates the
+    // earlier reference. Overrun ends an episode; it doesn't start another.
+    let last_heat = status.iter().rposition(|(_, value)| {
+        value
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Warm_Water_") && s != OVERRUN)
+    })?;
+    let (last_active, value) = &status[last_heat];
+    if value.as_deref() != Some(COMPRESSOR) {
         return None;
     }
-    let mut prev = boundary;
-    let mut first = None;
-    let mut confirmed = false;
-    let mut previous_temp: Option<f64> = None;
-    for &(t, raw) in lower {
-        let temp = raw.filter(|v| plausible_water_temp(*v))?;
-        if t <= prev || t > end.time {
+    let mut previous = *last_active;
+    let mut ended = false;
+    for (at, value) in &status[last_heat + 1..] {
+        let Some(value) = value.as_deref() else {
+            continue;
+        };
+        let idle = non_dhw(value);
+        if value == OVERRUN && ended {
+            // Overrun after unrelated operation is evidence of another episode
+            // even if its compressor polls were missed.
             return None;
         }
-        if t - prev > LOWER_CADENCE
-            && !(confirmed
-                && t - prev <= TimeDelta::seconds(90)
-                && previous_temp.is_some_and(|v| (temp - v).abs() <= 0.5)
-                && stable_idle_bracket(meter, prev, t))
-        {
+        if !idle && value != OVERRUN {
+            continue;
+        }
+        if *at <= previous || *at - previous > STATUS_GAP {
             return None;
         }
-        prev = t;
-        previous_temp = Some(temp);
-        if first.is_none() && temp >= FULL_LOWER_C {
-            first = Some((t, temp));
-        } else if first.is_some() {
-            // A single high sample cannot establish full. Do not move the
-            // anchor forward to sidestep a cold reading or a recorded draw.
-            if !confirmed && temp < FULL_LOWER_C {
-                return None;
-            }
-            if temp < HOT_OUTLET_C {
-                return None;
-            }
-            confirmed = true;
-        }
+        previous = *at;
+        ended = idle;
     }
-    if !confirmed || end.time - prev > LOWER_CADENCE {
+    if !ended || end - previous > STATUS_GAP {
         return None;
     }
-    let (at, lower_c) = first?;
-    let i = meter.iter().rposition(|m| m.time <= at)?;
-    let m = &meter[i..];
-    let (v, t1, flow) = m[0].inputs()?;
-    if at - m[0].time > METER_CADENCE
-        || t1 < HOT_OUTLET_C
-        || flow != 0.0
-        || m.last()?.time != end.time
-        || m.last()?.inputs()? != end.inputs()?
-    {
-        return None;
-    }
-    let mut draw_t1 = None;
-    for p in m.windows(2) {
-        let (a, _, _) = p[0].inputs()?;
-        let (b, t, f) = p[1].inputs()?;
-        if p[1].time <= p[0].time || !p[1].follows(p[0]) || t < HOT_OUTLET_C {
-            return None;
+    // Include a hot crossing observed during the same episode, rather than
+    // moving its reference forward to a still-hot poll after compression.
+    let mut first = *last_active;
+    for (at, value) in status[..last_heat].iter().rev() {
+        if first - *at > STATUS_GAP {
+            break;
         }
-        if p[1].time >= at && p[0].time < at && (b != a || f != 0.) {
-            return None;
-        }
-        if f > 0. || b > a {
-            let start = *draw_t1.get_or_insert(p[0].inputs()?.1);
-            if start - t > 0.5 {
-                return None;
-            } // do not replay through a thermal draw cap
-        } else {
-            draw_t1 = None
+        match value.as_deref() {
+            Some(COMPRESSOR) => first = *at,
+            Some(value) if non_dhw(value) || value.starts_with("Warm_Water_") => break,
+            _ => (),
         }
     }
-    (end_v >= v).then_some(Reference {
-        at,
-        volume: v,
-        t1,
-        lower: lower_c,
+    Some(CompressorEpisode {
+        first,
+        last: *last_active,
     })
 }
 
-pub(super) async fn lookup(
+fn valid_lower(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| plausible_water_temp(*v))
+}
+
+fn confirmed_lower(
+    episode: CompressorEpisode,
+    lower: &[Lower],
+    end: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, f64)> {
+    // Only the first hot poll of the episode or its immediate heat soak is
+    // eligible. A dated sub-threshold predecessor distinguishes this crossing
+    // from an already hot plateau (including after a later partial charge).
+    let i = lower.iter().position(|&(at, value)| {
+        at >= episode.first && valid_lower(value).is_some_and(|v| v >= FULL_LOWER_C)
+    })?;
+    let (at, value) = lower[i];
+    let (before, before_c) = *lower.get(i.checked_sub(1)?)?;
+    let (confirmed, confirmed_c) = *lower.get(i + 1)?;
+    if at - episode.last > LOWER_CADENCE
+        || before >= at
+        || at - before > LOWER_CADENCE
+        || valid_lower(before_c)? >= FULL_LOWER_C
+        || confirmed <= at
+        || confirmed - at > LOWER_CADENCE
+        || valid_lower(confirmed_c)? < FULL_LOWER_C
+    {
+        return None;
+    }
+    // After confirmation, a lower poll can cool or be briefly absent. Neither
+    // event creates a new anchor, and a long unobserved interval isn't replayable.
+    let mut previous = confirmed;
+    for &(time, temp) in &lower[i + 2..] {
+        if valid_lower(temp).is_none() {
+            continue;
+        }
+        if time <= previous || time - previous > LOWER_GAP {
+            return None;
+        }
+        previous = time;
+    }
+    (end - previous <= LOWER_GAP).then_some((at, value?))
+}
+
+fn replay(
+    (at, lower_c): (DateTime<Utc>, f64),
+    lower: &[Lower],
+    meter: &[MeterSample],
+    checkpoints: &[(DateTime<Utc>, f64)],
+    end: MeterSample,
+    cfg: &DhwConfig,
+    capacity: f64,
+) -> Option<(Reference, Balance)> {
+    let (_, end_t1, _) = end.inputs()?;
+    let last = meter.last()?;
+    if end_t1 < OUTLET_CUTOFF_C || last.time != end.time || last.inputs()? != end.inputs()? {
+        return None;
+    }
+    let i = meter
+        .partition_point(|sample| sample.time <= at)
+        .checked_sub(1)?;
+    let start = meter[i];
+    let (volume, t1, flow) = start.inputs()?;
+    if at - start.time > METER_CADENCE
+        || t1 < HOT_OUTLET_C
+        || flow != 0.
+        || i.checked_sub(1)
+            .is_some_and(|i| meter[i].time == start.time)
+    {
+        return None;
+    }
+    if start.time < at {
+        // The lower probe timestamps the reference, but the meter may straddle
+        // it. Do not claim full if a draw or register step straddled that instant.
+        let (v, t, f) = meter.get(i + 1)?.inputs()?;
+        if v != volume || t < HOT_OUTLET_C || f != 0. {
+            return None;
+        }
+    }
+    let reference = Reference {
+        at,
+        volume,
+        t1,
+        lower: lower_c,
+    };
+    let mut balance = Balance::new(start, capacity)?;
+    let mut lower_idx = lower.partition_point(|(time, _)| *time <= start.time);
+    let mut saved = checkpoints.iter().peekable();
+    for pair in meter[i..].windows(2) {
+        let [prev, sample] = [pair[0], pair[1]];
+        // A checkpoint was written after its meter observation. Apply only an
+        // upper bound at the last available sample as of its write, then debit
+        // subsequent draws from that bound rather than capping only at the end.
+        while let Some(&(_, litres)) = saved.next_if(|(time, _)| *time < sample.time) {
+            apply_checkpoint(&mut balance, litres, capacity - (prev.inputs()?.0 - volume));
+        }
+        if sample.time <= prev.time {
+            return None;
+        }
+        while lower
+            .get(lower_idx)
+            .is_some_and(|(time, _)| *time <= sample.time)
+        {
+            lower_idx += 1;
+        }
+        let dated_lower = lower_idx.checked_sub(1).and_then(|i| {
+            let (time, temp) = lower[i];
+            (sample.time - time <= LOWER_CADENCE)
+                .then(|| valid_lower(temp))
+                .flatten()
+        });
+        if !balance.advance(sample, dated_lower, cfg) {
+            return None;
+        }
+    }
+    for &(_, litres) in saved {
+        apply_checkpoint(&mut balance, litres, capacity - (end.inputs()?.0 - volume));
+    }
+    Some((reference, balance))
+}
+
+fn apply_checkpoint(balance: &mut Balance, saved: f64, by_register: f64) {
+    // v2/v3 have no cap provenance or source timestamp. A one-step disagreement
+    // is ordinary register quantization. Only restrict when both the independent
+    // balance and the legacy register projection disagree beyond that step.
+    if saved.is_finite()
+        && saved >= 0.
+        && balance.litres().min(by_register) - saved > LEGACY_REGISTER_STEP
+    {
+        balance.cap(saved);
+    }
+}
+
+/// Recover on demand after the caller observes live idle. The caller still
+/// owns live status and endpoint freshness; history is bounded by the meter time.
+pub(super) async fn recover(
     pg: &(impl GenericClient + Sync),
     end: MeterSample,
-    live_lower: f64,
+    cfg: &DhwConfig,
     capacity: f64,
-) -> Result<Option<Reference>, tokio_postgres::Error> {
-    // A real heating episode or distinctly cool lower zone delimits the next
-    // hot episode. If neither is present, a sliding lookback must not create one.
-    let since = end.time - TimeDelta::hours(24);
-    let boundary: Option<DateTime<Utc>> = pg.query_one(
-        "SELECT greatest(
-         (SELECT time FROM ebusd_poll_text WHERE field='Statuscode' AND value='Warm_Water_Compressor_active'
-          AND time BETWEEN $1 AND $2 ORDER BY time DESC LIMIT 1),
-         (SELECT time FROM ebusd_poll WHERE field='HwcStorageTemp' AND value BETWEEN 5 AND 42
-          AND time BETWEEN $1 AND $2 ORDER BY time DESC LIMIT 1))",
-        &[&since, &end.time],
-    ).await?.try_get(0)?;
-    let Some(start) = boundary else {
+) -> Result<Option<(Reference, Balance)>, tokio_postgres::Error> {
+    if !end.inputs().is_some_and(|(_, t1, _)| t1 >= OUTLET_CUTOFF_C) {
         return Ok(None);
-    };
-    let lower: Vec<(DateTime<Utc>, Option<f64>)> = pg
+    }
+    let since = end.time - LOOKBACK;
+    let status = pg
         .query(
-            "SELECT time,value::float8 FROM ebusd_poll WHERE field='HwcStorageTemp'
-        AND time>$1 AND time<=$2 ORDER BY time",
-            &[&start, &end.time],
+            "SELECT time, value FROM ebusd_poll_text
+             WHERE field='Statuscode' AND time BETWEEN $1 AND $2 ORDER BY time",
+            &[&since, &end.time],
         )
         .await?
         .iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
-        .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
-    let Some((at, _)) = lower
-        .iter()
-        .find(|(_, v)| v.is_some_and(|v| (FULL_LOWER_C..100.).contains(&v)))
-    else {
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<Result<Vec<Status>, tokio_postgres::Error>>()?;
+    let Some(episode) = completed_charge(&status, end.time) else {
         return Ok(None);
     };
-    let from = *at - METER_CADENCE;
-    let meter = pg
+    let lower_since = (episode.first - LOWER_CADENCE).max(since);
+    let lower = pg
         .query(
-            "SELECT time,dhw_volume_v1::float8,dhw_t1::float8,dhw_flow::float8 FROM multical
-        WHERE time BETWEEN $1 AND $2 ORDER BY time",
-            &[&from, &end.time],
+            "SELECT time, value::float8 FROM ebusd_poll
+             WHERE field='HwcStorageTemp' AND time BETWEEN $1 AND $2 ORDER BY time",
+            &[&lower_since, &end.time],
         )
         .await?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<Result<Vec<Lower>, tokio_postgres::Error>>()?;
+    let Some(anchor) = confirmed_lower(episode, &lower, end.time) else {
+        return Ok(None);
+    };
+    let from = (anchor.0 - METER_CADENCE).max(since);
+    let meter_args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&from, &end.time];
+    let checkpoint_args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&anchor.0, &end.time];
+    let (meter, checkpoints) = tokio::try_join!(
+        pg.query(
+            "SELECT time, dhw_volume_v1::float8, dhw_t1::float8, dhw_flow::float8 FROM multical
+             WHERE time BETWEEN $1 AND $2 ORDER BY time",
+            meter_args,
+        ),
+        pg.query(
+            "SELECT time, remaining_litres FROM dhw
+             WHERE time > $1 AND time <= $2 AND model_version IN (2,3)
+             AND remaining_litres IS NOT NULL ORDER BY time",
+            checkpoint_args,
+        ),
+    )?;
+    let meter = meter
         .iter()
         .map(MeterSample::decode)
         .collect::<Result<Vec<_>, _>>()?;
-    let Some(reference) = replay(start, &lower, &meter, end, live_lower) else {
-        return Ok(None);
-    };
-    let litres = (capacity - (end.inputs().unwrap().0 - reference.volume)).max(0.);
-    // A later numeric checkpoint is a veto, never an input to derive litres.
-    // Don't undo a cap the live loop saw but independent samples missed.
-    let conflict: bool = pg
-        .query_one(
-            "SELECT EXISTS(SELECT 1 FROM dhw WHERE time>$1 AND time<=$2
-        AND remaining_litres < $3::float8 - 0.01)",
-            &[&reference.at, &end.time, &litres],
-        )
-        .await?
-        .try_get(0)?;
-    Ok((!conflict).then_some(reference))
+    let checkpoints = checkpoints
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
+    Ok(replay(
+        anchor,
+        &lower,
+        &meter,
+        &checkpoints,
+        end,
+        cfg,
+        capacity,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CAPACITY: f64 = 220.;
+
     fn t(n: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1795959800 + n, 0).unwrap()
     }
-    fn meter(n: i64) -> MeterSample {
+
+    fn episode(first: i64, last: i64) -> CompressorEpisode {
+        CompressorEpisode {
+            first: t(first),
+            last: t(last),
+        }
+    }
+
+    fn lower(rows: &[(i64, f64)]) -> Vec<Lower> {
+        rows.iter().map(|&(n, c)| (t(n), Some(c))).collect()
+    }
+
+    fn statuses(rows: &[(i64, &str)]) -> Vec<Status> {
+        rows.iter().map(|&(n, s)| (t(n), Some(s.into()))).collect()
+    }
+
+    fn meter(n: i64, volume: f64, t1: f64, flow: f64) -> MeterSample {
         MeterSample {
             time: t(n),
-            volume: Some(if n >= 70 { 140060.0 } else { 140050.0 }),
-            t1: Some(46.3),
-            flow: Some(if n == 70 { 407.0 } else { 0.0 }),
+            volume: Some(volume),
+            t1: Some(t1),
+            flow: Some(flow),
         }
     }
+
+    fn close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
+    }
+
     // @lat: [[tests#DHW loop orchestration#Hot lower-probe recovery]]
     #[test]
-    fn november_heat_soak_counts_draw_after_first_hot_read_not_after_restart() {
-        let lower = [
-            (t(10), Some(44.5)),
-            (t(40), Some(45.0)),
-            (t(65), Some(45.5)),
-            (t(90), Some(44.5)),
-        ];
-        let history: Vec<_> = (1..=10).map(|n| meter(n * 10)).collect();
-        let r = replay(t(0), &lower, &history, meter(100), 44.5).unwrap();
-        assert_eq!(r.at, t(40));
-        assert_eq!(220.0 - (meter(100).volume.unwrap() - r.volume), 210.0);
-    }
-    #[test]
-    fn brief_lower_gap_only_after_reference_with_flat_warm_idle_meter() {
-        let lower = [
-            (t(10), Some(45.0)),
-            (t(40), Some(45.0)),
-            (t(70), Some(44.5)),
-            (t(144), Some(44.5)),
-        ];
-        let meter: Vec<_> = (0..=15)
-            .map(|n| MeterSample {
-                time: t(n * 10),
-                volume: Some(120.),
-                flow: Some(0.),
-                t1: Some(46.26),
+    fn replay_debits_before_confirmation_and_during_lower_gap_without_a_new_reference() {
+        let history = lower(&[(10, 44.5), (40, 45.), (70, 45.5), (100, 44.5), (180, 41.)]);
+        let anchor = confirmed_lower(episode(0, 0), &history, t(190)).unwrap();
+        let meters: Vec<_> = (4..=19)
+            .map(|n| {
+                let flow = if n == 5 || n == 19 { 360. } else { 0. };
+                meter(n * 10, 120., 46., flow)
             })
             .collect();
-        let run = |l: &[(_, _)], m: &[MeterSample]| {
-            replay(t(0), l, m, *m.last().unwrap(), 44.5).is_some()
-        };
-        assert!(run(&lower, &meter));
-        for which in 0..5 {
-            let mut m = meter.clone();
-            match which {
-                0 => m[9].flow = Some(12.),
-                1 => m[9].t1 = Some(45.5),
-                2 => {
-                    for s in &mut m[10..] {
-                        s.volume = Some(130.);
-                    }
-                }
-                3 => {
-                    m.drain(9..12);
-                }
-                _ => {
-                    m.pop();
-                }
-            }
-            assert!(!run(&lower, &m));
-        }
-        let mut moving = lower;
-        moving[3].1 = Some(45.5);
-        assert!(!run(&moving, &meter));
-        let mut long = lower;
-        long[2].0 = t(50);
-        assert!(!run(&long, &meter));
-        assert!(!run(
-            &[
-                (t(10), Some(45.0)),
-                (t(80), Some(45.0)),
-                (t(130), Some(45.0))
-            ],
-            &meter
-        ));
+        let end = *meters.last().unwrap();
+        let (reference, balance) = replay(
+            anchor,
+            &history,
+            &meters,
+            &[],
+            end,
+            &crate::HubConfig::default().dhw,
+            CAPACITY,
+        )
+        .unwrap();
+        assert_eq!(reference.at, t(40));
+        close(balance.litres(), CAPACITY - 2.);
     }
 
     #[test]
-    fn no_reset_from_single_hot_spike_cold_outlet_draw_at_anchor_gap_reset_or_cap() {
-        let times = [
-            (t(10), Some(44.5)),
-            (t(40), Some(45.0)),
-            (t(60), Some(45.5)),
-            (t(90), Some(44.5)),
+    fn no_minted_reference_from_delayed_heat_spikes_undated_gaps_or_an_old_hot_plateau() {
+        for rows in [
+            &[(10, 44.5), (40, 45.), (70, 44.5), (100, 45.5), (130, 45.5)][..],
+            &[(40, 44.5), (70, 45.), (100, 45.5)],
+            &[(10, 44.5), (40, 45.), (105, 45.5)],
+            &[(-30, 43.), (-10, 45.), (20, 45.5), (50, 45.)],
+            &[(10, 44.5), (40, 45.), (70, 45.5), (161, 43.)],
+        ] {
+            assert!(
+                confirmed_lower(episode(0, 0), &lower(rows), t(170)).is_none(),
+                "{rows:?}"
+            );
+        }
+        let mut history = lower(&[(10, 44.5), (40, 45.), (70, 45.5), (100, 44.)]);
+        history[2].1 = None;
+        assert!(confirmed_lower(episode(0, 0), &history, t(110)).is_none());
+        history[2].1 = Some(45.5);
+        assert!(confirmed_lower(episode(0, 0), &history, t(191)).is_none());
+    }
+
+    #[test]
+    fn status_allows_brief_holes_but_rejects_long_gaps_and_unfinished_charges() {
+        let idle = "Heating_Compressor_active";
+        let short = statuses(&[(0, COMPRESSOR), (30, idle), (154, idle), (184, idle)]);
+        assert_eq!(completed_charge(&short, t(200)), Some(episode(0, 0)));
+        assert!(completed_charge(&short, t(335)).is_none());
+        let long = statuses(&[(0, COMPRESSOR), (30, idle), (185, idle)]);
+        assert!(completed_charge(&long, t(200)).is_none());
+        let later = statuses(&[(0, COMPRESSOR), (30, idle), (60, COMPRESSOR)]);
+        assert!(completed_charge(&later, t(70)).is_none());
+        let later = statuses(&[(0, COMPRESSOR), (30, idle), (60, COMPRESSOR), (90, idle)]);
+        assert_eq!(completed_charge(&later, t(95)), Some(episode(60, 60)));
+        for new_phase in ["Warm_Water_Prerun", OVERRUN] {
+            let later = statuses(&[(0, COMPRESSOR), (30, idle), (60, new_phase), (90, idle)]);
+            assert!(completed_charge(&later, t(95)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_hot_crossing_during_the_latest_episode_is_recovered_only_after_it_ends() {
+        let active = statuses(&[
+            (-60, COMPRESSOR),
+            (-30, "Standby"),
+            (0, COMPRESSOR),
+            (30, COMPRESSOR),
+            (60, COMPRESSOR),
+        ]);
+        assert!(completed_charge(&active, t(85)).is_none());
+        let mut ended = active;
+        ended.extend(statuses(&[(90, "Warm_Water_Overrun"), (120, "Standby")]));
+        let charge = completed_charge(&ended, t(130)).unwrap();
+        assert_eq!(charge, episode(0, 60));
+        let lower = lower(&[(5, 44.), (35, 45.), (65, 45.), (95, 45.), (125, 44.)]);
+        assert_eq!(confirmed_lower(charge, &lower, t(130)), Some((t(35), 45.)));
+    }
+
+    #[test]
+    fn meter_must_continuously_bracket_the_anchor_and_match_the_endpoint() {
+        let lower = lower(&[(15, 45.), (45, 45.)]);
+        let cfg = crate::HubConfig::default().dhw;
+        let end = meter(50, 120., 44.2, 0.);
+        let base = [
+            meter(10, 120., 44.2, 0.),
+            meter(20, 120., 44.2, 0.),
+            meter(30, 120., 44.2, 0.),
+            meter(40, 120., 44.2, 0.),
+            end,
         ];
-        let base: Vec<_> = (1..=10).map(|n| meter(n * 10)).collect();
-        let run = |lower: &[(_, _)], m: &[MeterSample]| {
-            replay(t(0), lower, m, meter(100), 44.5).is_some()
+        let run = |m: &[MeterSample]| replay((t(15), 45.), &lower, m, &[], end, &cfg, CAPACITY);
+        assert!(run(&base).is_some());
+        for (i, bad) in [
+            (0, meter(10, 120., 43.9, 0.)),
+            (0, meter(10, 120., 44.2, 50.)),
+            (1, meter(20, 120., 43.9, 0.)),
+            (1, meter(20, 120., 44.2, 50.)),
+            (1, meter(20, 130., 44.2, 0.)),
+            (3, meter(40, 110., 44.2, 0.)),
+            (3, meter(30, 120., 44.2, 0.)),
+            (4, meter(50, 120., 44.3, 0.)),
+        ] {
+            let mut meters = base;
+            meters[i] = bad;
+            assert!(run(&meters).is_none(), "{bad:?}");
+        }
+        assert!(run(&[base[0], base[1], base[4]]).is_none());
+        assert!(run(&base[..4]).is_none());
+    }
+
+    #[test]
+    fn dated_temperature_caps_survive_a_rebound_and_debit_subsequent_draws() {
+        let lower = lower(&[(10, 45.), (30, 45.), (40, 37.)]);
+        let cfg = crate::HubConfig::default().dhw;
+        let meters = [
+            meter(10, 120., 45., 0.),
+            meter(20, 120., 45., 0.),
+            meter(30, 120., 45., 360.),
+            meter(40, 120., 45., 360.),
+            meter(50, 120., 45., 0.),
+            meter(60, 120., 45., 360.),
+        ];
+        let run = |meters: &[MeterSample]| {
+            replay(
+                (t(10), 45.),
+                &lower,
+                meters,
+                &[],
+                *meters.last().unwrap(),
+                &cfg,
+                CAPACITY,
+            )
         };
-        for (i, v) in [(1, None), (2, Some(44.5)), (3, Some(41.5))] {
-            let mut bad = times;
-            bad[i].1 = v;
-            assert!(!run(&bad, &base));
-        }
-        let mut bad = times;
-        bad[1].0 = t(75);
-        assert!(!run(&bad, &base));
-        for (i, key) in [(3, 0), (3, 1), (7, 2), (7, 3), (7, 4)] {
-            let mut m = base.clone();
-            match key {
-                0 => m[i].t1 = Some(40.),
-                1 => m[i].flow = Some(200.),
-                2 => m[i].volume = Some(120.),
-                3 => {
-                    m[i].t1 = Some(45.2);
-                    m[i].flow = Some(400.)
-                }
-                _ => m[i].time = t(10),
-            }
-            assert!(!run(&times, &m), "{i} {key}");
-        }
+        close(run(&meters).unwrap().1.litres(), cfg.vol_above_hwc - 1.);
+        let mut cold = meters;
+        cold[3].t1 = Some(39.5);
+        close(run(&cold).unwrap().1.litres(), 0.);
+        assert!(
+            run(&cold[..4]).is_none(),
+            "cold outlet at the recovery endpoint"
+        );
+    }
+
+    #[test]
+    fn checkpoint_quantization_is_not_a_cap_but_an_independent_discrepancy_can_be() {
+        let lower = lower(&[(10, 45.), (30, 45.)]);
+        let cfg = crate::HubConfig::default().dhw;
+        let meters = [
+            meter(10, 120., 45., 0.),
+            meter(20, 120., 45., 720.),
+            meter(30, 130., 45., 0.),
+            meter(40, 130., 45., 360.),
+        ];
+        let run = |saved| {
+            replay(
+                (t(10), 45.),
+                &lower,
+                &meters,
+                &[(t(35), saved)],
+                meters[3],
+                &cfg,
+                CAPACITY,
+            )
+            .unwrap()
+            .1
+            .litres()
+        };
+        close(run(210.), 217.);
+        // Even one step below the register projection is still ambiguous.
+        close(run(200.), 217.);
+        close(run(20.), 19.);
+        close(run(0.), 0.);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL on 127.0.0.1 via Z2M_TEST_PG_URL"]
+    async fn pg_november_29_wash_up_replays_from_the_first_hot_read() {
+        let config: tokio_postgres::Config =
+            std::env::var("Z2M_TEST_PG_URL").unwrap().parse().unwrap();
+        assert!(
+            matches!(config.get_hosts(), [tokio_postgres::config::Host::Tcp(host)] if host == "127.0.0.1")
+                && config.get_hostaddrs().is_empty()
+        );
+        let (mut client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let pg = client.transaction().await.unwrap();
+        // November 29: final compressor report 13:43:48, lower first hot at
+        // 13:44:29 then 13:45:00. Preserve those readings, both register steps'
+        // observed magnitudes, 17.80278 L by flow, and the observed status/
+        // lower gap lengths. Reconstruct the intervening polls from the
+        // observed ten-second cadence, flow aggregates and cooling trend.
+        pg.batch_execute(
+            "CREATE TEMP TABLE multical(time timestamptz, dhw_volume_v1 float8, dhw_t1 float8, dhw_flow float8);
+             CREATE TEMP TABLE ebusd_poll_text(time timestamptz, field text, value text);
+             CREATE TEMP TABLE ebusd_poll(time timestamptz, field text, value float8);
+             CREATE TEMP TABLE dhw(time timestamptz, remaining_litres float8, model_version int);
+             INSERT INTO ebusd_poll_text VALUES ('2026-11-29 13:43:48+00','Statuscode','Warm_Water_Compressor_active');
+             INSERT INTO ebusd_poll_text
+             SELECT s,'Statuscode','Heating_Compressor_active'
+             FROM generate_series('2026-11-29 13:44:19+00'::timestamptz,'2026-11-29 20:30:29+00','31 s') s
+             WHERE s NOT BETWEEN '2026-11-29 17:10:00+00' AND '2026-11-29 17:11:40+00';
+             INSERT INTO ebusd_poll VALUES
+                 ('2026-11-29 13:43:18+00','HwcStorageTemp',44.5),
+                 ('2026-11-29 13:43:50+00','HwcStorageTemp',44.5),
+                 ('2026-11-29 13:44:29+00','HwcStorageTemp',45),
+                 ('2026-11-29 13:45:00+00','HwcStorageTemp',45);
+             INSERT INTO ebusd_poll
+             SELECT s,'HwcStorageTemp',45.5 - LEAST(10,floor(i/80.0))*0.5
+             FROM generate_series('2026-11-29 13:45:31+00'::timestamptz,'2026-11-29 20:30:29+00','31 s') WITH ORDINALITY h(s,i)
+             WHERE i <> 210;
+             UPDATE ebusd_poll SET time=time+interval '12 s'
+                 WHERE time='2026-11-29 15:34:01+00';
+             INSERT INTO multical
+             SELECT s, CASE WHEN s < '2026-11-29 13:52:30+00' THEN 140050.0030517578
+                            WHEN s < '2026-11-29 19:15:50+00' THEN 140059.99755859375
+                            ELSE 140070.00732421875 END,
+                 CASE WHEN s < '2026-11-29 13:44:40+00' THEN 46.32
+                      ELSE 46.50 - i*0.00058 END,
+                 CASE
+                     WHEN s='2026-11-29 13:44:50+00' THEN 174
+                     WHEN s='2026-11-29 13:45:00+00' THEN 27
+                     WHEN s BETWEEN '2026-11-29 13:52:00+00' AND '2026-11-29 13:52:30+00' THEN 380
+                     WHEN s='2026-11-29 13:52:40+00' THEN 11
+                     WHEN s BETWEEN '2026-11-29 14:05:00+00' AND '2026-11-29 14:05:10+00' THEN 184
+                     WHEN s BETWEEN '2026-11-29 15:05:00+00' AND '2026-11-29 15:05:20+00' THEN 107
+                     WHEN s='2026-11-29 16:05:00+00' THEN 54
+                     WHEN s='2026-11-29 16:05:10+00' THEN 55
+                     WHEN s='2026-11-29 16:35:00+00' THEN 154
+                     WHEN s='2026-11-29 16:35:10+00' THEN 103
+                     WHEN s BETWEEN '2026-11-29 19:14:40+00' AND '2026-11-29 19:15:50+00' THEN 433
+                     WHEN s='2026-11-29 19:16:00+00' THEN 42
+                     WHEN s='2026-11-29 19:32:00+00' THEN 116
+                     ELSE 0 END
+             FROM generate_series('2026-11-29 13:44:10+00'::timestamptz,'2026-11-29 20:30:30+00','10 s') WITH ORDINALITY m(s,i);
+             INSERT INTO dhw VALUES ('2026-11-29 16:13:28+00',210.0054931640625,3),
+                                    ('2026-11-29 19:33:00+00',200,2),
+                                    ('2026-11-29 20:30:00+00',NULL,2);",
+        ).await.unwrap();
+
+        let cfg = crate::HubConfig::default().dhw;
+        let end = crate::dhw_gap::latest_meter(&pg).await.unwrap().unwrap();
+        let (r, balance) = recover(&pg, end, &cfg, CAPACITY).await.unwrap().unwrap();
+        assert_eq!(r.at.to_rfc3339(), "2026-11-29T13:44:29+00:00");
+        close(r.volume, 140050.0030517578);
+        close(r.t1, 46.32);
+        close(r.lower, 45.);
+        close(balance.litres(), CAPACITY - 17.80277777777778);
+
+        pg.batch_execute("INSERT INTO dhw VALUES ('2026-11-29 19:00:00+00',20,3);")
+            .await
+            .unwrap();
+        let (same, capped) = recover(&pg, end, &cfg, CAPACITY).await.unwrap().unwrap();
+        assert_eq!(same.at, r.at);
+        close(capped.litres(), 20. - (3506. + 116.) / 360.);
+        pg.batch_execute(
+            "INSERT INTO ebusd_poll_text VALUES ('2026-11-29 20:20:01+00','Statuscode','Warm_Water_Compressor_active');",
+        ).await.unwrap();
+        assert!(recover(&pg, end, &cfg, CAPACITY).await.unwrap().is_none());
+        pg.rollback().await.unwrap();
     }
 }
