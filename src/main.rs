@@ -791,55 +791,8 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
   }
 
   /* Hot water */
-  .hw-row {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-  }
-  .tank {
-    position: relative;
-    width: 60px;
-    height: 120px;
-    border: 3px solid #555;
-    border-radius: 10px;
-    overflow: hidden;
-    background: #222;
-    flex-shrink: 0;
-  }
-  .water {
-    position: absolute;
-    bottom: 0;
-    width: 100%;
-    background: linear-gradient(to top, #cc2200, #ff4433);
-    transition: height 1s ease, background 1s ease;
-    border-radius: 0 0 7px 7px;
-  }
-  .water.cool {
-    background: linear-gradient(to top, #2255aa, #4488cc);
-  }
-  .water.warm {
-    background: linear-gradient(to top, #cc8800, #ffaa33);
-  }
-  .water.unknown {
-    background:
-      repeating-linear-gradient(
-        -45deg,
-        rgba(255, 210, 120, 0.95) 0px,
-        rgba(255, 210, 120, 0.95) 10px,
-        rgba(180, 90, 0, 0.95) 10px,
-        rgba(180, 90, 0, 0.95) 20px
-      );
-  }
-  .hw-info { display: flex; flex-direction: column; }
-  .litres { font-size: 40px; font-weight: 700; }
-  .hw-label { font-size: 14px; color: #999; }
-  .hw-status { font-size: 14px; font-weight: 600; margin-top: 2px; }
-  .hw-status.empty { color: #ff4444; }
-  .hw-status.low { color: #ffaa00; }
-  .hw-status.ok { color: #44cc44; }
-  .hw-status.full { color: #ff4433; }
-  .hw-status.unknown { color: #ffbf66; }
-  .hw-updated { font-size: 11px; color: #666; margin-top: 2px; }
+  .litres { font-size: 36px; font-weight: 700; }
+  .hw-age { color: #aaa; font-size: 16px; white-space: nowrap; }
 
   /* Lights */
   .light-row {
@@ -960,15 +913,7 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
 <body>
   <div class="section">
     <h2>💧 Hot Water</h2>
-    <div class="hw-row">
-      <div class="tank"><div class="water" id="water"></div></div>
-      <div class="hw-info">
-        <div class="litres" id="litres">—</div>
-        <div class="hw-label" id="hw-label">litres remaining</div>
-        <div class="hw-status" id="hw-status"></div>
-        <div class="hw-updated" id="hw-updated"></div>
-      </div>
-    </div>
+    <p><span class="litres" id="litres">—</span><span class="hw-age" id="hw-age"></span></p>
   </div>
 
   <div class="section">
@@ -1033,93 +978,47 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
 <script>
 const LIGHTS = ['landing', 'hall', 'top_landing'];
 
+// Display history only. Never feed a cached reading back to the hub.
+const waterKey = 'hotWater.displayReading.v1';
+let lastWater = null;
+function validWater(r) {
+  return r && Number.isFinite(r.at) && r.at > 0 && Number.isFinite(r.min)
+    && Number.isFinite(r.max) && r.min >= 0 && r.max >= r.min;
+}
+function waterReading(d) {
+  const range = d.remaining_litres_range;
+  if (range) return {min:range.min, max:range.max, at:Date.parse(d.timestamp)};
+  const live = Number.isFinite(d.remaining_litres);
+  const litres = live ? d.remaining_litres : d.last_known_estimate?.litres;
+  return {min:litres, max:litres, at:Date.parse(live ? d.timestamp : d.last_known_estimate?.sample_at)};
+}
+function renderHotWater() {
+  const amount = document.getElementById('litres'), age = document.getElementById('hw-age');
+  if (!lastWater) { amount.textContent = 'No estimate yet'; age.textContent = ''; return; }
+  const {min,max,at} = lastWater, minutes = Math.max(0, Math.floor((Date.now()-at)/60000));
+  amount.textContent = (min === max ? Math.round(min) : Math.round(min) + '–' + Math.round(max)) + ' L';
+  const elapsed = minutes < 1 ? 'just now' : minutes < 60 ? minutes + ' min ago'
+    : minutes < 1440 ? Math.floor(minutes/60) + ' h ago' : Math.floor(minutes/1440) + ' d ago';
+  age.textContent = ' · updated ' + elapsed;
+}
+try {
+  const saved = JSON.parse(localStorage.getItem(waterKey));
+  if (validWater(saved)) lastWater = saved;
+} catch { /* Storage is optional. */ }
+renderHotWater();
 async function updateHotWater() {
   try {
-    const r = await fetch('/api/hot-water');
-    const d = await r.json();
-    if (!r.ok || !d.ok) throw new Error('Hot-water status unavailable');
-    const litresEl = document.getElementById('litres');
-    const updatedEl = document.getElementById('hw-updated');
-    const waterEl = document.getElementById('water');
-    const el = document.getElementById('hw-status');
-
-    const label = document.getElementById('hw-label');
-    label.textContent = 'litres remaining';
-    waterEl.classList.remove('cool', 'warm', 'unknown');
-
-    if (d.remaining_litres_range) {
-      const {min, max} = d.remaining_litres_range;
-      litresEl.textContent = '~' + Math.round(min) + '–' + Math.round(max);
-      waterEl.style.height = '100%';
-      waterEl.classList.add('unknown');
-      el.textContent = 'Estimated range';
-      el.className = 'hw-status unknown';
-      updatedEl.textContent = d.timestamp
-        ? 'Meter estimate at ' + new Date(d.timestamp).toLocaleTimeString()
-        : 'Meter estimate after restart';
-      return;
+    const response = await fetch('/api/hot-water');
+    if (!response.ok) return;
+    const data = await response.json();
+    if (!data.ok) return;
+    const reading = waterReading(data);
+    if (validWater(reading) && (!lastWater || reading.at >= lastWater.at)) {
+      lastWater = reading;
+      renderHotWater();
+      try { localStorage.setItem(waterKey, JSON.stringify(reading)); } catch {}
     }
-
-    if (!Number.isFinite(d.remaining_litres)
-        || d.multical_stale || d.storage_unavailable || d.charge_status_unavailable) {
-      litresEl.textContent = '?';
-      waterEl.style.height = '100%';
-      waterEl.classList.add('unknown');
-      el.textContent = 'Unknown';
-      el.className = 'hw-status unknown';
-      if (!d.multical_stale) {
-        updatedEl.textContent = d.storage_unavailable
-          ? 'Storage temperature unavailable'
-          : d.charge_status_unavailable
-            ? 'Charge status unavailable'
-            : 'Waiting for a hot lower-cylinder reading and continuous draw history';
-      } else if (d.timestamp) {
-        const t = new Date(d.timestamp);
-        updatedEl.textContent = 'Multical stale since ' + t.toLocaleString();
-      } else {
-        updatedEl.textContent = 'Multical data unavailable';
-      }
-      const last = d.last_known_estimate;
-      if (Number.isFinite(last?.litres)) {
-        litresEl.textContent = '~' + Math.round(last.litres);
-        label.textContent = 'litres at last estimate';
-        el.textContent = 'Not a live reading';
-        updatedEl.textContent = new Date(last.sample_at).toLocaleTimeString() + ' · ' + updatedEl.textContent;
-      }
-      return;
-    }
-
-    const litres = Math.round(d.remaining_litres);
-    const pct = Math.min(100, Math.max(0, (litres / d.full_litres) * 100));
-    litresEl.textContent = '~' + litres;
-    waterEl.style.height = pct + '%';
-    // Colour by effective temperature: hot (≥42) → warm (38–42) → cool (<38)
-    const et = d.effective_t1 || 0;
-    if (et > 0 && et < 38) waterEl.classList.add('cool');
-    else if (et >= 38 && et < 42) waterEl.classList.add('warm');
-    const cs = d.charge_state || '';
-    if (cs === 'charging_below') { el.textContent = 'Heating below'; el.className = 'hw-status low'; }
-    else if (cs === 'charging_uniform') { el.textContent = 'Heating uniformly'; el.className = 'hw-status ok'; }
-    else if (litres <= 0) { el.textContent = 'Empty'; el.className = 'hw-status empty'; }
-    else if (litres < 40 || (d.effective_t1 && d.effective_t1 < 42)) { el.textContent = 'Low'; el.className = 'hw-status low'; }
-    else if (litres < 150) { el.textContent = 'OK'; el.className = 'hw-status ok'; }
-    else if (cs === 'partial' || litres < Math.round(d.full_litres)) { el.textContent = 'Partial'; el.className = 'hw-status ok'; }
-    else { el.textContent = 'Full'; el.className = 'hw-status full'; }
-    if (d.timestamp) {
-      const t = new Date(d.timestamp);
-      updatedEl.textContent = 'Updated ' + t.toLocaleTimeString()
-        + (d.hot_reference_at ? ' · Lower cylinder hot at ' + new Date(d.hot_reference_at).toLocaleTimeString() : '');
-    } else {
-      updatedEl.textContent = '';
-    }
-  } catch(e) {
-    document.getElementById('litres').textContent = '?';
-    document.getElementById('water').classList.add('unknown');
-    document.getElementById('hw-label').textContent = 'litres remaining';
-    document.getElementById('hw-status').textContent = 'Dashboard offline';
-    document.getElementById('hw-status').className = 'hw-status unknown';
-    document.getElementById('hw-updated').textContent = 'No live hot-water reading';
-  }
+  } catch { /* Keep the amount and its original time if this request fails. */ }
 }
 
 function buildLights() {
@@ -1299,6 +1198,7 @@ updateLights();
 updateDhwStatus();
 updateHeating();
 setInterval(updateHotWater, 30000);
+setInterval(renderHotWater, 10000);
 setInterval(updateLights, 5000);
 setInterval(updateDhwStatus, 10000);
 setInterval(updateHeating, 15000);
