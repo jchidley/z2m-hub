@@ -468,7 +468,7 @@ When the upstream heating service returns valid JSON, z2m-hub must relay that JS
 
 ### Heating mode style errors include ok false
 
-For heating mode, away, and kill actions, local JSON or transport errors must be wrapped as `{ "ok": false, "error": ... }` so the dashboard gets a stable failure shape.
+For preview, trial start, and hand-back actions, local JSON or transport errors must be wrapped as `{ "ok": false, "error": ... }` so the dashboard gets a stable failure shape.
 
 ### Heating status style errors omit ok false
 
@@ -482,17 +482,13 @@ The heating status wrapper must call the upstream `/status` endpoint with HTTP G
 
 If the upstream status endpoint replies with malformed JSON, z2m-hub must return an `{ "error": ... }` object without adding `ok: false`, preserving the read-path error shape.
 
-### Heating mode and kill call their upstream POST endpoints
+### Explicit heating actions only
 
-The heating mode wrapper must POST to `/mode/{mode}`, and the kill wrapper must POST to `/kill`, so dashboard actions hit the intended upstream control routes.
+Preview, trial start and hand-back POST to their dedicated upstream routes. No free-form mode names or legacy combined-control commands may cross the action boundary.
 
-### Heating away forwards request JSON body unchanged
+### Unconfirmed actions report failure
 
-The heating away wrapper must POST to `/mode/away` and forward the dashboard JSON body unchanged so the upstream service receives the requested away window payload intact.
-
-### Heating mode invalid JSON keeps ok false error shape
-
-If a heating mode action gets a malformed upstream JSON body, z2m-hub must return `{ "ok": false, "error": ... }` so write-style actions keep their stable failure contract.
+A missing endpoint, malformed acknowledgement or transport error must not be displayed as a successful hand-back. Do not retry against the legacy toggle.
 
 ## Config loading
 

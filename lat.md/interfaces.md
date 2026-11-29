@@ -57,4 +57,4 @@ Writes use plain INSERT with an explicit server timestamp and are event-driven (
 
 Heating mode changes are delegated to a separate service rather than implemented in this binary.
 
-`HEATING_MVP_URL` points at `http://127.0.0.1:3031`. z2m-hub forwards status, mode changes, away payloads, and emergency kill requests to that service and relays its JSON response back to the dashboard.
+`HEATING_MVP_URL` points at `http://127.0.0.1:3031`. The phone reads `/status`. Its only heating commands are `POST /api/heating/action/{action}`: `preview` → `/mode/heating_preview`, `start-trial` → `/mode/heating_trial`, and `handback` → `/handback`. Starting requires a separate confirmation on the phone. The hub never translates a missing route to an old mode or kill command. These actions require a controller implementing those exact routes; an older controller is not trial-ready. Cold feedback is a separate observation POST to `/api/heating/feedback`, relayed to `/trial/feedback`; it is never a mode action. The dashboard keeps a stable ID for an unconfirmed submission. Hot-water reporting and the separate manual boost are unchanged.

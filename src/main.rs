@@ -474,11 +474,13 @@ async fn main() {
         .route("/api/dhw/status", get(api_dhw_status))
         .route("/api/heating/status", get(api_heating_status))
         .route(
-            "/api/heating/mode/{mode}",
-            axum::routing::post(api_heating_mode),
+            "/api/heating/feedback",
+            axum::routing::post(api_heating_feedback),
         )
-        .route("/api/heating/away", axum::routing::post(api_heating_away))
-        .route("/api/heating/kill", axum::routing::post(api_heating_kill))
+        .route(
+            "/api/heating/action/{action}",
+            axum::routing::post(api_heating_action),
+        )
         .with_state(app_state);
 
     tokio::select! {
@@ -900,11 +902,8 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
     text-transform: capitalize;
     margin-bottom: 10px;
   }
-  .heating-mode.occupied { color: #44cc44; }
-  .heating-mode.short_absence { color: #ffaa00; }
-  .heating-mode.away_until { color: #ff6633; }
-  .heating-mode.disabled { color: #666; }
-  .heating-mode.monitor_only { color: #6699ff; }
+  .heating-mode.heating_trial { color: #44cc44; }
+  .heating-mode.heating_preview { color: #6699ff; }
   .heating-btns {
     display: flex;
     gap: 6px;
@@ -925,8 +924,7 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
     -webkit-tap-highlight-color: transparent;
   }
   .mode-btn:active { background: #333; }
-  .mode-btn.active { background: #2a4a2a; color: #44cc44; }
-  .heating-away-info {
+  .heating-info {
     font-size: 13px;
     color: #666;
     margin-top: 6px;
@@ -954,15 +952,22 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
   </div>
 
   <div class="section">
-    <h2>🏠 Heating</h2>
+    <h2>🏠 Space heating</h2>
     <div class="heating-mode" id="heating-mode">—</div>
+    <p>Hot water stays on Vaillant timers.</p>
     <div class="heating-btns">
-      <button class="mode-btn" id="hm-occupied" onclick="setHeatingMode('occupied')">Occupied</button>
-      <button class="mode-btn" id="hm-short-absence" onclick="setHeatingMode('short-absence')">Short Absence</button>
-      <button class="mode-btn" id="hm-disabled" onclick="setHeatingMode('disabled')">Disabled</button>
+      <button class="mode-btn" onclick="heatingAction('preview')">Preview (no writes)</button>
+      <button class="mode-btn" onclick="heatingAction('start-trial')">Start adaptive period</button>
+      <button class="mode-btn" onclick="heatingAction('handback')">Return to Vaillant control</button>
     </div>
-    <div class="heating-away-info" id="heating-away-info"></div>
-    <button class="boost-btn" style="margin-top:8px;color:#ff4444" onclick="killHeating()">🛑 Kill / Restore Baseline</button>
+    <div class="heating-info" id="heating-reason"></div>
+    <div role="status" id="heating-result"></div>
+    <details><summary>Record Aldora cold feedback</summary>
+      <p>Observation only. No heating change. Leave the time blank for now.</p>
+      <label>When she felt cold: <input id="cold-time" type="datetime-local"></label>
+      <button class="mode-btn" id="cold-save" onclick="recordCold()">Save cold report</button>
+      <div role="status" id="cold-result"></div>
+    </details>
   </div>
 
   <div class="section">
@@ -1125,39 +1130,70 @@ async function updateDhwStatus() {
 }
 
 // ── Heating MVP ──
-const HEATING_MODES = ['occupied', 'short-absence', 'disabled'];
-
 async function updateHeating() {
+  const el = document.getElementById('heating-mode');
+  const reason = document.getElementById('heating-reason');
   try {
     const r = await fetch('/api/heating/status');
     const d = await r.json();
-    if (!d.mode) return;
-    const el = document.getElementById('heating-mode');
-    const awayEl = document.getElementById('heating-away-info');
-    el.textContent = d.mode.replace('_', ' ');
+    if (!r.ok || typeof d.mode !== 'string') throw new Error(d.error || 'No controller status');
+    el.textContent = d.handback_pending ? 'Hand-back not verified'
+      : d.mode === 'disabled' ? 'Controller disabled'
+      : d.mode === 'occupied' && d.write_scope === 'heating_only' ? 'Adaptive space heating'
+      : d.mode.replaceAll('_', ' ');
     el.className = 'heating-mode ' + d.mode;
-    if (d.away_until) {
-      const t = new Date(d.away_until);
-      awayEl.textContent = 'Return: ' + t.toLocaleString();
-    } else {
-      awayEl.textContent = d.last_reason || '';
+    reason.textContent = d.last_reason || '';
+  } catch (e) {
+    el.textContent = 'Status unavailable';
+    reason.textContent = e.message;
+  }
+}
+
+async function heatingAction(action) {
+  if (action === 'start-trial' && !confirm('Start the supervised space-heating trial now? The controller may change heating settings. Hot water stays with the Vaillant.')) return;
+  const result = document.getElementById('heating-result');
+  const buttons = document.querySelectorAll('.heating-btns button');
+  buttons.forEach(b => b.disabled = true);
+  result.textContent = 'Waiting for controller…';
+  try {
+    const r = await fetch('/api/heating/action/' + action, {method: 'POST'});
+    const d = await r.json();
+    if (!r.ok || d.ok !== true) throw new Error(d.error || d.reason || 'No acknowledgement');
+    result.textContent = d.summary || (action === 'handback' ? 'Hand-back verified.'
+      : action === 'preview' ? 'Preview: ' + JSON.stringify(d)
+      : 'Adaptive period acknowledged.');
+  } catch (e) {
+    result.textContent = 'Action unconfirmed: ' + e.message + '. Check controller status.';
+  }
+  buttons.forEach(b => b.disabled = false);
+  await updateHeating();
+}
+
+// Keep the observation ID on an ambiguous response, including a page reload.
+async function recordCold() {
+  const el = document.getElementById('cold-result'), btn = document.getElementById('cold-save');
+  const time = document.getElementById('cold-time').value;
+  btn.disabled = true;
+  try {
+    const key = 'heating.pendingCold';
+    // A retry of an unconfirmed submission must send the same timestamp + ID.
+    let pending = JSON.parse(sessionStorage.getItem(key) || 'null');
+    if (!pending || pending.input !== time) {
+      const when = time ? new Date(time) : new Date();
+      if (!Number.isFinite(when.getTime()) || when > new Date()) throw new Error('Choose a time in the past.');
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
+      pending = {input:time, body:{observation_id:id, observed_at:when.toISOString()}};
+      sessionStorage.setItem(key, JSON.stringify(pending));
     }
-    HEATING_MODES.forEach(m => {
-      const btn = document.getElementById('hm-' + m);
-      if (btn) btn.className = (d.mode === m || d.mode === m.replace('-','_')) ? 'mode-btn active' : 'mode-btn';
-    });
-  } catch(e) { console.error(e); }
-}
-
-async function setHeatingMode(mode) {
-  await fetch('/api/heating/mode/' + mode, { method: 'POST' });
-  setTimeout(updateHeating, 500);
-}
-
-async function killHeating() {
-  if (!confirm('Restore baseline and disable controller?')) return;
-  await fetch('/api/heating/kill', { method: 'POST' });
-  setTimeout(updateHeating, 500);
+    const r = await fetch('/api/heating/feedback', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(pending.body)});
+    const d = await r.json();
+    if (!r.ok || d.ok !== true) throw new Error(d.error || 'Not acknowledged; retry to check.');
+    sessionStorage.removeItem(key);
+    document.getElementById('cold-time').value = '';
+    el.textContent = 'Recorded for ' + new Date(d.observed_at).toLocaleString() + '. No heating change.';
+  } catch (e) { el.textContent = 'Not confirmed: ' + e.message; }
+  btn.disabled = false;
 }
 
 buildLights();
@@ -1209,54 +1245,67 @@ async fn api_heating_status(State(state): State<AppState>) -> Json<serde_json::V
     Json(heating_proxy_json(result, false))
 }
 
-async fn api_heating_mode(
-    State(state): State<AppState>,
-    axum::extract::Path(mode): axum::extract::Path<String>,
-) -> Json<serde_json::Value> {
-    let url = format!("{HEATING_MVP_URL}/mode/{mode}");
-    let result = match state.http_client.post(&url).send().await {
-        Ok(resp) => resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
-    };
-    Json(heating_proxy_json(result, true))
+// Only these operations may cross the heating proxy. Never translate an action
+// to legacy /kill or /mode/occupied when running against an older controller.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum HeatingAction {
+    Preview,
+    StartTrial,
+    Handback,
 }
 
-async fn api_heating_away(
+impl HeatingAction {
+    fn upstream_path(self) -> &'static str {
+        match self {
+            Self::Preview => "/mode/heating_preview",
+            Self::StartTrial => "/mode/heating_trial",
+            Self::Handback => "/handback",
+        }
+    }
+}
+
+async fn api_heating_action(
+    State(state): State<AppState>,
+    axum::extract::Path(action): axum::extract::Path<HeatingAction>,
+) -> Json<serde_json::Value> {
+    let url = format!("{HEATING_MVP_URL}{}", action.upstream_path());
+    relay_heating_request(
+        state
+            .http_client
+            .post(url)
+            .timeout(Duration::from_secs(150)),
+    )
+    .await
+}
+
+async fn api_heating_feedback(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let result = match state
-        .http_client
-        .post(format!("{HEATING_MVP_URL}/mode/away"))
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) => resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
-    };
-    Json(heating_proxy_json(result, true))
+    relay_heating_request(
+        state
+            .http_client
+            .post(format!("{HEATING_MVP_URL}/trial/feedback"))
+            .timeout(Duration::from_secs(20))
+            .json(&body),
+    )
+    .await
 }
 
-async fn api_heating_kill(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let result = match state
-        .http_client
-        .post(format!("{HEATING_MVP_URL}/kill"))
-        .send()
-        .await
-    {
-        Ok(resp) => resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
-    };
+async fn relay_heating_request(request: reqwest::RequestBuilder) -> Json<serde_json::Value> {
+    let result = async {
+        let response = request.send().await?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await?;
+        Ok::<_, reqwest::Error>(if status.is_success() || body["ok"] == false {
+            body
+        } else {
+            serde_json::json!({"ok": false, "error": format!("Controller returned {status}")})
+        })
+    }
+    .await
+    .map_err(|e| e.to_string());
     Json(heating_proxy_json(result, true))
 }
 
@@ -2272,7 +2321,23 @@ mod tests {
                 }),
             )
             .route(
-                "/kill",
+                "/trial/feedback",
+                axum::routing::post({
+                    let requests = requests.clone();
+                    move |Json(body): Json<serde_json::Value>| {
+                        let requests = requests.clone();
+                        async move {
+                            requests
+                                .lock()
+                                .expect("recorded requests mutex")
+                                .push(("POST /trial/feedback".into(), Some(body)));
+                            Json(serde_json::json!({"ok":true,"observation_id":"cold-1"}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/handback",
                 axum::routing::post({
                     let requests = requests.clone();
                     move || {
@@ -2281,29 +2346,12 @@ mod tests {
                             requests
                                 .lock()
                                 .expect("recorded requests mutex")
-                                .push(("POST /kill".to_string(), None));
-                            Json(serde_json::json!({"ok": true, "killed": true}))
+                                .push(("POST /handback".to_string(), None));
+                            Json(serde_json::json!({"ok": true, "verified": true}))
                         }
                     }
                 }),
             );
-        let app = app.route(
-            "/mode/away",
-            axum::routing::post({
-                let requests = requests.clone();
-                move |Json(body): Json<serde_json::Value>| {
-                    let requests = requests.clone();
-                    async move {
-                        requests
-                            .lock()
-                            .expect("recorded requests mutex")
-                            .push(("POST /mode/away".to_string(), Some(body.clone())));
-                        Json(serde_json::json!({"ok": true, "until": body["until"].clone()}))
-                    }
-                }
-            }),
-        );
-
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 3031))
             .await
             .expect("bind heating test server");
@@ -2366,7 +2414,7 @@ mod tests {
                 }),
             )
             .route(
-                "/kill",
+                "/handback",
                 axum::routing::post({
                     let requests = requests.clone();
                     move || {
@@ -2375,29 +2423,12 @@ mod tests {
                             requests
                                 .lock()
                                 .expect("recorded requests mutex")
-                                .push(("POST /kill".to_string(), None));
-                            invalid_json_response()
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/mode/away",
-                axum::routing::post({
-                    let requests = requests.clone();
-                    move |Json(body): Json<serde_json::Value>| {
-                        let requests = requests.clone();
-                        async move {
-                            requests
-                                .lock()
-                                .expect("recorded requests mutex")
-                                .push(("POST /mode/away".to_string(), Some(body)));
+                                .push(("POST /handback".to_string(), None));
                             invalid_json_response()
                         }
                     }
                 }),
             );
-
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 3031))
             .await
             .expect("bind heating invalid json test server");
@@ -4137,176 +4168,82 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#Heating proxy#Heating mode and kill call their upstream POST endpoints]]
+    // @lat: [[tests#Heating proxy#Explicit heating actions only]]
     #[tokio::test]
-    async fn heating_mode_and_kill_call_their_upstream_post_endpoints() {
+    async fn heating_actions_call_only_trial_endpoints() {
         let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let server = spawn_heating_test_server(requests.clone()).await;
         let state = test_app_state(dead_test_pg());
 
-        let Json(mode_resp) = api_heating_mode(
-            State(state.clone()),
-            axum::extract::Path("comfort".to_string()),
-        )
-        .await;
-        let Json(kill_resp) = api_heating_kill(State(state)).await;
-
+        for (action, expected) in [
+            (
+                HeatingAction::Preview,
+                serde_json::json!({"ok":true, "mode":"heating_preview"}),
+            ),
+            (
+                HeatingAction::StartTrial,
+                serde_json::json!({"ok":true, "mode":"heating_trial"}),
+            ),
+            (
+                HeatingAction::Handback,
+                serde_json::json!({"ok":true, "verified":true}),
+            ),
+        ] {
+            let Json(reply) =
+                api_heating_action(State(state.clone()), axum::extract::Path(action)).await;
+            assert_eq!(reply, expected);
+        }
         assert_eq!(
-            mode_resp,
-            serde_json::json!({"ok": true, "mode": "comfort"})
-        );
-        assert_eq!(kill_resp, serde_json::json!({"ok": true, "killed": true}));
-        assert_eq!(
-            requests.lock().expect("recorded requests mutex").as_slice(),
-            &[
-                ("POST /mode/comfort".to_string(), None),
-                ("POST /kill".to_string(), None),
+            *requests.lock().unwrap(),
+            vec![
+                ("POST /mode/heating_preview".into(), None),
+                ("POST /mode/heating_trial".into(), None),
+                ("POST /handback".into(), None),
             ]
         );
-
+        for legacy in ["occupied", "away", "kill", "disabled", "short-absence"] {
+            assert!(serde_json::from_value::<HeatingAction>(serde_json::json!(legacy)).is_err());
+        }
         server.abort();
         let _ = server.await;
     }
 
-    // @lat: [[tests#Heating proxy#Heating away forwards request JSON body unchanged]]
     #[tokio::test]
-    async fn heating_away_forwards_request_json_body_unchanged() {
+    async fn cold_feedback_only_forwards_the_timestamped_observation() {
         let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let server = spawn_heating_test_server(requests.clone()).await;
-        let state = test_app_state(dead_test_pg());
-        let body = serde_json::json!({"until": "2026-04-11T18:30:00Z", "reason": "school run"});
-
-        let Json(resp) = api_heating_away(State(state), Json(body.clone())).await;
-
+        let body =
+            serde_json::json!({"observation_id":"cold-1","observed_at":"2026-11-29T08:00:00Z"});
+        let Json(reply) =
+            api_heating_feedback(State(test_app_state(dead_test_pg())), Json(body.clone())).await;
+        assert_eq!(reply["ok"], true);
         assert_eq!(
-            resp,
-            serde_json::json!({"ok": true, "until": "2026-04-11T18:30:00Z"})
+            *requests.lock().unwrap(),
+            vec![("POST /trial/feedback".into(), Some(body))]
         );
-        assert_eq!(
-            requests.lock().expect("recorded requests mutex").as_slice(),
-            &[("POST /mode/away".to_string(), Some(body))]
-        );
-
         server.abort();
         let _ = server.await;
     }
 
-    // @lat: [[tests#Heating proxy#Heating mode invalid JSON keeps ok false error shape]]
+    // @lat: [[tests#Heating proxy#Unconfirmed actions report failure]]
     #[tokio::test]
-    async fn heating_mode_invalid_json_keeps_ok_false_error_shape() {
+    async fn heating_handback_invalid_json_is_not_success() {
         let _guard = heating_test_lock().lock().await;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let server = spawn_heating_invalid_json_server(requests.clone()).await;
         let state = test_app_state(dead_test_pg());
-
-        let Json(resp) =
-            api_heating_mode(State(state), axum::extract::Path("comfort".to_string())).await;
-
-        assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(
-            resp["error"].as_str().is_some(),
-            "mode error text missing: {resp}"
-        );
+        let Json(reply) =
+            api_heating_action(State(state), axum::extract::Path(HeatingAction::Handback)).await;
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].is_string());
         assert_eq!(
-            requests.lock().expect("recorded requests mutex").as_slice(),
-            &[("POST /mode/comfort".to_string(), None)]
+            *requests.lock().unwrap(),
+            vec![("POST /handback".into(), None)]
         );
-
         server.abort();
         let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn heating_mode_transport_failures_include_ok_false() {
-        let _guard = heating_test_lock().lock().await;
-        let state = test_app_state(dead_test_pg());
-
-        let Json(resp) =
-            api_heating_mode(State(state), axum::extract::Path("comfort".to_string())).await;
-
-        assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(
-            resp["error"].as_str().is_some(),
-            "mode transport error missing: {resp}"
-        );
-    }
-
-    #[tokio::test]
-    async fn heating_away_invalid_json_keeps_ok_false_error_shape() {
-        let _guard = heating_test_lock().lock().await;
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = spawn_heating_invalid_json_server(requests.clone()).await;
-        let state = test_app_state(dead_test_pg());
-        let body = serde_json::json!({"until": "2026-04-11T18:30:00Z", "reason": "school run"});
-
-        let Json(resp) = api_heating_away(State(state), Json(body.clone())).await;
-
-        assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(
-            resp["error"].as_str().is_some(),
-            "away error text missing: {resp}"
-        );
-        assert_eq!(
-            requests.lock().expect("recorded requests mutex").as_slice(),
-            &[("POST /mode/away".to_string(), Some(body))]
-        );
-
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn heating_away_transport_failures_include_ok_false() {
-        let _guard = heating_test_lock().lock().await;
-        let state = test_app_state(dead_test_pg());
-        let body = serde_json::json!({"until": "2026-04-11T18:30:00Z"});
-
-        let Json(resp) = api_heating_away(State(state), Json(body)).await;
-
-        assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(
-            resp["error"].as_str().is_some(),
-            "away transport error missing: {resp}"
-        );
-    }
-
-    #[tokio::test]
-    async fn heating_kill_invalid_json_keeps_ok_false_error_shape() {
-        let _guard = heating_test_lock().lock().await;
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = spawn_heating_invalid_json_server(requests.clone()).await;
-        let state = test_app_state(dead_test_pg());
-
-        let Json(resp) = api_heating_kill(State(state)).await;
-
-        assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(
-            resp["error"].as_str().is_some(),
-            "kill error text missing: {resp}"
-        );
-        assert_eq!(
-            requests.lock().expect("recorded requests mutex").as_slice(),
-            &[("POST /kill".to_string(), None)]
-        );
-
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn heating_kill_transport_failures_include_ok_false() {
-        let _guard = heating_test_lock().lock().await;
-        let state = test_app_state(dead_test_pg());
-
-        let Json(resp) = api_heating_kill(State(state)).await;
-
-        assert_eq!(resp["ok"], serde_json::json!(false));
-        assert!(
-            resp["error"].as_str().is_some(),
-            "kill transport error missing: {resp}"
-        );
     }
 
     // ── HTTP handler tests ───────────────────────────────────────────────
