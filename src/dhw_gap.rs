@@ -61,6 +61,23 @@ impl MeterSample {
     }
 }
 
+/// Include short wash-up readings between loop polls. Only the last row is
+/// paired with the current eBUS observation. A real hole still fails follows().
+pub(crate) async fn poll_window(
+    pg: &(impl GenericClient + Sync),
+) -> Result<Vec<MeterSample>, tokio_postgres::Error> {
+    pg.query(
+        "SELECT time, dhw_volume_v1::float8, dhw_t1::float8, dhw_flow::float8
+        FROM multical WHERE time >= now() - interval '50 seconds' ORDER BY time",
+        &[],
+    )
+    .await?
+    .iter()
+    .map(MeterSample::decode)
+    .collect()
+}
+
+#[cfg(test)]
 pub(crate) async fn latest_meter(
     pg: &(impl GenericClient + Sync),
 ) -> Result<Option<MeterSample>, tokio_postgres::Error> {
@@ -172,7 +189,7 @@ fn flat_meter_bracket(
     let flat_and_stable = history.iter().all(|sample| {
         sample
             .inputs()
-            .is_some_and(|(v, t, _)| v == volume && stable_outlet(t, saved.t1))
+            .is_some_and(|(v, t, flow)| flow == 0. && v == volume && stable_outlet(t, saved.t1))
     });
     (covered && flat_and_stable).then_some(start)
 }

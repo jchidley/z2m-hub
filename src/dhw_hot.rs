@@ -7,12 +7,11 @@ use tokio_postgres::GenericClient;
 const LOOKBACK: TimeDelta = TimeDelta::hours(24);
 const FULL_LOWER_C: f64 = 45.0;
 const HOT_OUTLET_C: f64 = 44.0;
-const OUTLET_CUTOFF_C: f64 = 40.0;
 const LOWER_CADENCE: TimeDelta = TimeDelta::seconds(60);
 const METER_CADENCE: TimeDelta = TimeDelta::seconds(25);
-// The November 29 history has a 74 s lower gap and a 124 s status gap after
+// The November 29 history has a 97 s lower gap and a 124 s status gap after
 // confirmation. Bridge these short holes, not hours without heat history.
-const LOWER_GAP: TimeDelta = TimeDelta::seconds(90);
+const LOWER_GAP: TimeDelta = TimeDelta::seconds(150);
 const STATUS_GAP: TimeDelta = TimeDelta::seconds(150);
 const COMPRESSOR: &str = "Warm_Water_Compressor_active";
 const OVERRUN: &str = "Warm_Water_Overrun";
@@ -152,14 +151,14 @@ fn replay(
     (at, lower_c): (DateTime<Utc>, f64),
     lower: &[Lower],
     meter: &[MeterSample],
-    checkpoints: &[(DateTime<Utc>, f64)],
+    checkpoints: &[(DateTime<Utc>, f64, i32)],
     end: MeterSample,
     cfg: &DhwConfig,
     capacity: f64,
 ) -> Option<(Reference, Balance)> {
-    let (_, end_t1, _) = end.inputs()?;
+    end.inputs()?;
     let last = meter.last()?;
-    if end_t1 < OUTLET_CUTOFF_C || last.time != end.time || last.inputs()? != end.inputs()? {
+    if last.time != end.time || last.inputs()? != end.inputs()? {
         return None;
     }
     let i = meter
@@ -197,8 +196,14 @@ fn replay(
         // A checkpoint was written after its meter observation. Apply only an
         // upper bound at the last available sample as of its write, then debit
         // subsequent draws from that bound rather than capping only at the end.
-        while let Some(&(_, litres)) = saved.next_if(|(time, _)| *time < sample.time) {
-            apply_checkpoint(&mut balance, litres, capacity - (prev.inputs()?.0 - volume));
+        while let Some(&(_, litres, version)) = saved.next_if(|(time, _, _)| *time < sample.time) {
+            apply_checkpoint(
+                &mut balance,
+                litres,
+                version,
+                cfg.vol_above_hwc,
+                capacity - (prev.inputs()?.0 - volume),
+            );
         }
         if sample.time <= prev.time {
             return None;
@@ -219,19 +224,35 @@ fn replay(
             return None;
         }
     }
-    for &(_, litres) in saved {
-        apply_checkpoint(&mut balance, litres, capacity - (end.inputs()?.0 - volume));
+    for &(_, litres, version) in saved {
+        apply_checkpoint(
+            &mut balance,
+            litres,
+            version,
+            cfg.vol_above_hwc,
+            capacity - (end.inputs()?.0 - volume),
+        );
     }
     Some((reference, balance))
 }
 
-fn apply_checkpoint(balance: &mut Balance, saved: f64, by_register: f64) {
+fn apply_checkpoint(
+    balance: &mut Balance,
+    saved: f64,
+    version: i32,
+    lower_cap: f64,
+    by_register: f64,
+) {
     // v2/v3 have no cap provenance or source timestamp. A one-step disagreement
     // is ordinary register quantization. Only restrict when both the independent
     // balance and the legacy register projection disagree beyond that step.
     if saved.is_finite()
         && saved >= 0.
-        && balance.litres().min(by_register) - saved > LEGACY_REGISTER_STEP
+        && (version == 4
+            || saved == 0.
+            || saved == 20.
+            || saved == lower_cap
+            || balance.litres().min(by_register) - saved > LEGACY_REGISTER_STEP)
     {
         balance.cap(saved);
     }
@@ -245,7 +266,7 @@ pub(super) async fn recover(
     cfg: &DhwConfig,
     capacity: f64,
 ) -> Result<Option<(Reference, Balance)>, tokio_postgres::Error> {
-    if !end.inputs().is_some_and(|(_, t1, _)| t1 >= OUTLET_CUTOFF_C) {
+    if end.inputs().is_none() {
         return Ok(None);
     }
     let since = end.time - LOOKBACK;
@@ -286,8 +307,8 @@ pub(super) async fn recover(
             meter_args,
         ),
         pg.query(
-            "SELECT time, remaining_litres FROM dhw
-             WHERE time > $1 AND time <= $2 AND model_version IN (2,3)
+            "SELECT time, remaining_litres, model_version FROM dhw
+             WHERE time > $1 AND time <= $2 AND model_version IN (2,3,4)
              AND remaining_litres IS NOT NULL ORDER BY time",
             checkpoint_args,
         ),
@@ -298,7 +319,7 @@ pub(super) async fn recover(
         .collect::<Result<Vec<_>, _>>()?;
     let checkpoints = checkpoints
         .iter()
-        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
         .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
     Ok(replay(
         anchor,
@@ -382,7 +403,7 @@ mod tests {
             &[(40, 44.5), (70, 45.), (100, 45.5)],
             &[(10, 44.5), (40, 45.), (105, 45.5)],
             &[(-30, 43.), (-10, 45.), (20, 45.5), (50, 45.)],
-            &[(10, 44.5), (40, 45.), (70, 45.5), (161, 43.)],
+            &[(10, 44.5), (40, 45.), (70, 45.5), (221, 43.)],
         ] {
             assert!(
                 confirmed_lower(episode(0, 0), &lower(rows), t(170)).is_none(),
@@ -393,7 +414,7 @@ mod tests {
         history[2].1 = None;
         assert!(confirmed_lower(episode(0, 0), &history, t(110)).is_none());
         history[2].1 = Some(45.5);
-        assert!(confirmed_lower(episode(0, 0), &history, t(191)).is_none());
+        assert!(confirmed_lower(episode(0, 0), &history, t(251)).is_none());
     }
 
     #[test]
@@ -491,10 +512,7 @@ mod tests {
         let mut cold = meters;
         cold[3].t1 = Some(39.5);
         close(run(&cold).unwrap().1.litres(), 0.);
-        assert!(
-            run(&cold[..4]).is_none(),
-            "cold outlet at the recovery endpoint"
-        );
+        close(run(&cold[..4]).unwrap().1.litres(), 0.);
     }
 
     #[test]
@@ -507,12 +525,12 @@ mod tests {
             meter(30, 130., 45., 0.),
             meter(40, 130., 45., 360.),
         ];
-        let run = |saved| {
+        let run = |saved, version| {
             replay(
                 (t(10), 45.),
                 &lower,
                 &meters,
-                &[(t(35), saved)],
+                &[(t(35), saved, version)],
                 meters[3],
                 &cfg,
                 CAPACITY,
@@ -521,11 +539,12 @@ mod tests {
             .1
             .litres()
         };
-        close(run(210.), 217.);
+        close(run(210., 3), 217.);
         // Even one step below the register projection is still ambiguous.
-        close(run(200.), 217.);
-        close(run(20.), 19.);
-        close(run(0.), 0.);
+        close(run(200., 3), 217.);
+        close(run(20., 3), 19.);
+        close(run(0., 3), 0.);
+        close(run(211., 4), 210.); // honor even a small later v4 cap
     }
 
     #[tokio::test]

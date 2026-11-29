@@ -14,29 +14,9 @@ Keep headings in simple words, avoid inline code spans or syntax fragments in he
 
 These specs cover the gap-based completion model that runs when a DHW charge ends before crossover.
 
-### Dissolved thermocline credits the inferred refill
+### Partial credit uses the calibrated gap boundaries
 
-A dissolved gap credits up to the 177 L inflection estimate, bounded by the selected capacity, and keeps the state partial. It must not take litres away if the prior estimate was higher.
-
-### Sharp thermocline preserves prior remaining
-
-A gap above the sharp threshold must keep the pre-charge remaining litres because the charge did not meaningfully homogenise the cylinder.
-
-### Intermediate gap interpolates toward the inferred refill
-
-A gap between the two thresholds must interpolate smoothly from the prior remaining litres toward the inferred refill rather than snapping to either extreme.
-
-### Dissolved boundary stays on interpolation path
-
-A gap exactly equal to `gap_dissolved` must not take the strict dissolved branch; it should still flow through the interpolation path and preserve the partial-state label.
-
-### Sharp boundary keeps prior litres without full reset
-
-A gap exactly equal to `gap_sharp` must not take the strict sharp branch; it should produce the unchanged litre result without claiming a full reset.
-
-### Dissolved gap can recover from zero remaining
-
-A dissolved-gap completion must refill the estimate even if prior remaining litres were already zero.
+For a witnessed warm charge ending without overlap with a draw, interpolate between unchanged prior litres (sharp gap) and the 177 L partial-credit ceiling (dissolved gap). Check both boundaries, midpoint, and a prior balance above the ceiling.
 
 ### Remaining stays within zero and full capacity
 
@@ -48,63 +28,13 @@ With the same prior state and configuration, making the post-charge temperature 
 
 ## DHW charge completion
 
-These specs cover the branch that runs when a charge ends and decides whether crossover made the cylinder effectively full.
-
-### Crossover completion restores full litres and full state
-
-When a charge has achieved crossover, charge completion must restore `remaining` to `full_litres`, set the state to full, and snapshot the end-of-charge temperatures for later standby handling.
-
-### Charge completion without crossover falls back to the gap model
-
-When crossover was not achieved, charge completion must delegate to the no-crossover gap model instead of forcing the tank to full.
+The source-timestamped loop tests cover a hot crossover during a real DHW cycle, draws before completion, missing heat evidence, partial completion with a coincident meter step, and rejection of a cold relative crossover.
 
 ## DHW draw tracking
 
-These specs cover the logic that subtracts drawn volume and then applies temperature-based safety caps during a draw.
+Test the litre balance before the first pulse, the pulse that catches up, and the next draw.
 
-### Volume draw alone reduces remaining litres
-
-With no temperature crash signals, a draw must still reduce remaining litres according to the cumulative volume drawn since the last reset.
-
-### Hwc storage crash caps remaining at the upper sensor volume
-
-A first HwcStorage crash beyond the configured threshold must cap remaining litres at the configured volume above the HwcStorage sensor.
-
-### A repeated Hwc storage crash does not reapply the cap logic
-
-Once a HwcStorage crash has already been recorded for the active draw, later loop iterations must not keep re-triggering the first-crash cap branch.
-
-### A moderate T1 drop caps remaining at twenty litres
-
-A T1 drop above 0.5°C but not above 1.5°C must cap remaining litres at 20L to reflect a descending thermocline at draw-off height.
-
-### A severe T1 drop forces remaining to zero
-
-A T1 drop above 1.5°C must force remaining litres to zero because useful hot water is exhausted at draw-off level.
-
-### A T1 drop exactly at one point five degrees stays on the twenty litre cap
-
-A T1 drop exactly equal to 1.5°C must not take the strict zero-litres branch; it should remain on the weaker 20L cap path.
-
-### A severe T1 drop overrides a Hwc crash cap
-
-When both the HwcStorage crash and severe T1-drop conditions happen in the same draw update, the stronger zero-litres T1 rule must win.
-
-### Hwc storage crash sets detected flag when remaining already within cap
-
-When the first HwcStorage crash fires but remaining litres are already within the cap, the crash must arm the detected flag without modifying remaining litres.
-
-### Severe T1 drop is idempotent when remaining is already zero
-
-When a severe T1 drop fires on a draw where remaining litres are already zero, the helper must keep remaining at zero rather than treating the no-op as an error or producing a negative value.
-
-### Moderate T1 drop does not raise remaining when already below twenty litres
-
-When a moderate T1 drop fires on a draw where remaining litres are already below twenty litres, the helper must leave remaining unchanged. The twenty-litre cap only lowers remaining; it must never raise it.
-
-### Remaining never increases during a draw
-
-For any valid state and any volume advance, calling the draw-tracking helper must never increase remaining litres. All cap branches only lower remaining; none may raise it regardless of temperature drop magnitude or crash detection state.
+Cover nonuniform intervals, positive flow below the thermal threshold, duplicate and conflicting timestamps, missed flow, reset/invalid input, exact 25 s continuity, pre-draw temperature caps, 40°C sustained cutoff, and subtraction after a cap. The model must not increase litres or claim unobserved water use across a gap.
 
 ## DHW standby decay
 
@@ -324,7 +254,7 @@ When `ReconnectingPg` cannot establish a PostgreSQL session at all, its write pa
 
 ### Write row maps all dhw columns from state
 
-The pure row-mapping helper feeding `write_dhw_to_pg` must project every persisted `dhw` column from `DhwState` with the expected PostgreSQL types and values, including `model_version = 2`.
+The pure row-mapping helper feeding `write_dhw_to_pg` must project every persisted `dhw` column from `DhwState` with the expected PostgreSQL types and values, including `model_version = 4`.
 
 This keeps the persistence contract PostgreSQL-first by testing the actual insert payload shape.
 
@@ -364,107 +294,29 @@ Recommended values exactly equal to `full_litres_min` or `full_litres_max` must 
 
 For any in-range recommended value, the autoload result must be greater than or equal to the current value, ensuring capacity can only increase at startup.
 
-## DHW startup
-
-These specs cover the litre/register offset arithmetic at a known charge completion. Restart history regression cases are covered in the real PostgreSQL tests below.
-
-### Volume at reset reconstructs from drawn volume
-
-Given full_litres, remaining, and the current Multical register, `volume_at_reset` must equal `volume_now - (full_litres - remaining)` so the draw tracker resumes correctly.
-
-### Volume at reset at full capacity gives current volume
-
-When remaining equals full capacity (nothing drawn), `volume_at_reset` must equal the current register reading.
-
-### Volume at reset clamps negative drawn to zero
-
-When remaining exceeds full capacity (defensive edge case), the already-drawn amount must be clamped to zero so `volume_at_reset` never exceeds the current register.
-
-### Volume at reset increases with register reading
-
-For fixed full_litres and remaining, a higher Multical register reading must always produce a higher or equal volume_at_reset.
-
-### Volume at reset increases with remaining litres
-
-For fixed full_litres and volume_now, higher remaining litres (less drawn) must produce a higher or equal volume_at_reset.
-
 ## DHW loop orchestration
 
-These specs cover the small pure orchestration helper that applies one live DHW polling tick to in-memory state.
+Exercise source timestamps through charge tracking, persistence and the phone API.
 
-### Unknown charge status invalidates the estimate
+### Household draw acceptance
 
-Malformed or partial responses with no valid positive must invalidate a point without completing a tracked charge. The API reports unknown; valid storage stays visible.
+A qualifying witnessed charge yields 220 L. Six litres of flow before the first register step must give 214 L, including a draw during charging and a period of missing heat inputs.
 
-### Either valid positive status establishes charging
-
-An explicit `load` or a structurally valid `Status01` with `hwc` starts charge tracking even if the other request fails or returns garbage.
-
-### Live crossover requires a newly tracked completion
-
-A newly tracked cycle with crossover and an observed end restores 220 L.
-
-After an unknown charge status, already-active charging and a subsequent idle tick cannot reuse pre-gap crossover. A partial charge or crossover without completion cannot restore a point.
+A duplicate sample and a subsequent 10 L register step must leave 214 L; check the draw-end checkpoint and the live API. A flat idle tick requests no write. A request-only boost cannot refill the tank.
 
 ### Hot lower-probe recovery
 
-Replay the November post-charge heat soak: the first 45°C lower reading is the reference, not the last hot reading. A later 10 L register step leaves about 210 L even after restart; a second step leaves about 200 L.
+Recover the first corroborated hot reference from dated history, not the last hot reading or the process restart.
 
-After the full reference is confirmed, bridge a short missing lower reading only with flat, zero-flow, continuously sampled warm meter evidence and stable lower endpoints. Do not bridge a draw, a reset, a long gap, or an open end.
-
-Reject an isolated hot spike, a cold outlet, a draw at the anchor, thermal cap, register reset, or missing coverage. The PostgreSQL fixture checks the real queries and that a contrary numeric checkpoint vetoes replay.
+Count all observed draws from that point, including flow before a register step. Standby cooling and brief missing lower readings need not erase a working water meter. Reject insufficient anchor evidence, meter discontinuities and long unobserved heat intervals; respect thermal caps.
 
 ### Meter and temperature discontinuities invalidate the estimate
 
-Missing or aged samples, invalid temperatures, missing flow, backward or reset registers, and a source-time gap prevent resuming the old point after fresh samples return.
+Missing, aged or invalid meter samples, backward/reset registers, and a source-time gap invalidate the old point. A missing heat read breaks charge continuity immediately; a prolonged heat outage also invalidates the balance.
 
 ### An invalidation survives a failed write
 
-A failed attempt to revoke persisted litres remains pending and is retried even if the sensors are still unavailable. Idle unknown ticks stop writing once that marker is saved.
-
-### Charge start captures T1 baseline and resets crossover tracking
-
-When a live tick sees idle transition to charging, it must snapshot the current `t1_now` as `t1_at_charge_start`, clear any stale crossover flag, enter `charging_below`, and avoid requesting a write before a completion event.
-
-### Crossover at the charge start threshold promotes uniform charging
-
-While charging is active, `hwc_now >= t1_at_charge_start` must mark crossover achieved and switch the state to `charging_uniform` even at exact equality, without forcing an immediate write.
-
-### Achieved crossover stays uniform for the rest of the charge
-
-Once a charging cycle has already marked crossover achieved, later charging ticks below the threshold must not clear the crossover flag or demote the state back to `charging_below` before charge completion.
-
-### Steady charging without draw or completion does not request persistence
-
-While charging continues with no charge-end transition and no draw-volume advance, the live-tick helper must keep the in-memory charging state up to date without requesting a PostgreSQL write.
-
-### Charge end resets volume and requests a write
-
-When a live tick sees charging transition to idle, it must run charge completion, reset `volume_at_reset` to the current Multical register, clear any stale Hwc crash flag, and request persistence.
-
-### Draw start snapshots temperatures and clears prior crash state
-
-When draw flow crosses the active threshold, the live-tick helper must start draw tracking by snapshotting current T1/Hwc readings and clearing any prior crash flag.
-
-### Draw flow at the exact threshold does not start a draw
-
-A live tick with `dhw_flow == draw_flow_min` must not be treated as an active draw, because draw tracking only starts once flow exceeds the configured threshold.
-
-### Draw start with volume advance requests a write
-
-If draw flow crosses the active threshold and the Multical volume has already advanced past `volume_at_reset` on that tick, the helper must both enter drawing state and request persistence of the updated litres.
-
-### Active draw skips standby decay
-
-While a draw is active, the helper must not run standby cooling even if the tick is not charging, so draw tracking does not get mixed with idle cooling logic.
-
-### Draw writes stop at a flat register
-
-Record each new meter step, a cap that reduces remaining litres at a flat meter, and the draw end. Repeated samples after the end do not write. Failed writes stay pending through unusable inputs and stop retrying once saved.
-
-### Draw end clears drawing and requests a write
-
-When a draw was active on the previous tick but the current flow is below threshold, the live-tick helper must clear the drawing flag and request persistence of the updated state.
+A failed revocation remains pending even without telemetry. Once saved, do not write repeated idle NULL markers.
 
 ## Heating proxy
 
@@ -562,7 +414,7 @@ These specs cover the small parsing rules z2m-hub applies to ebusd text response
 
 A valid six-field Status01 response ending in `;hwc` must be recognised as active DHW charging even when the sfmode string is not `load`.
 
-### Sfmode load marks charging without hwc suffix
+### Boost request is not delivered heat
 
 The DHW status snapshot must still report charging when `HwcSFMode` is `load` even if the Status01 pump-state suffix is something else.
 
@@ -574,9 +426,9 @@ Missing or invalid flow and return readings are null independently. The phone sh
 
 The direct `HwcStorageTemp` helper must accept numeric replies strictly between 0°C and 100°C, excluding subnormal-scale float32 values and return no temperature on a failed read or malformed reply.
 
-### Charging helper treats either sfmode load or Status01 hwc as charging
+### Charging helper reads physical pump mode
 
-The direct charging helper reports active when either `HwcSFMode` is `load` or valid `Status01` reports pump state `hwc`, idle only when both signals are known and non-charging, and unknown otherwise.
+Only valid pump state `hwc` reports DHW charging to the estimator. Valid non-DHW pump states report idle, even with an outstanding boost request. Malformed telemetry is unknown.
 
 ### eBUS command sends one newline-terminated request and trims the reply
 

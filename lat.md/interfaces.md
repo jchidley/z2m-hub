@@ -23,7 +23,7 @@ Key endpoints are:
 
 The light toggle API is optimistic: it returns the intended new state before Zigbee2MQTT confirms the device state.
 
-`GET /api/hot-water` returns a numeric `remaining_litres` (including a genuine zero) only for a known estimate with usable inputs. A measured restart range has NULL `remaining_litres` and a display-only `remaining_litres_range: {min, max}`; without a supported range both are null. In both cases `charge_state` is `"unknown"` and `effective_t1`, `t1` and `crossover_achieved` are null. `multical_stale`, `storage_unavailable` and `charge_status_unavailable` independently describe the inputs; `hwc_storage` and the last observed Multical timestamp remain available when measured. The phone preserves a range rather than inventing a point.
+`GET /api/hot-water` returns a numeric `remaining_litres` (including a genuine zero) only for a known balance with a fresh usable meter. A brief loss of charge/storage telemetry blocks heat credit, not measured draw debits. A measured restart range has NULL `remaining_litres` and a display-only `remaining_litres_range: {min, max}`; without a supported range both are null. In both cases `charge_state` is `"unknown"` and `effective_t1`, `t1` and `crossover_achieved` are null. `multical_stale`, `storage_unavailable` and `charge_status_unavailable` independently describe the inputs; `hwc_storage` and the last observed Multical timestamp remain available when measured. The phone preserves a range rather than inventing a point.
 
 The phone shows the latest quantity and the age of its source reading, e.g. **210 L · updated 2 min ago**. Current, range and display-only `last_known_estimate` readings use their meter sample time, not the HTTP poll time or `hot_reference_at`. The phone keeps the last displayed reading across a failed poll or reload and continues to age it. With neither a current nor recent in-memory estimate, the API can supply a display-only `last_recorded_estimate` from the latest numeric model checkpoint, dated by its original database write time (not a meter timestamp). Without any reading it shows **No estimate yet**. This display history never enters the estimator, ledger or boost controls.
 
@@ -45,7 +45,7 @@ Heat-pump control uses one TCP connection per command to ebusd on `localhost:888
 
 The server writes `command + "\n"`, shuts down the write side, and reads until EOF. The code assumes ebusd remains line-based and request/response oriented. Commands used today include `read -f -c 700 HwcSFMode`, `read -f -c hmu Status01`, `read -f -c 700 HwcStorageTemp`, and `write -c 700 HwcSFMode load`.
 
-For charge tracking, known non-load mode tokens are `auto`, `idle`, and `off`. A valid `Status01` has five finite temperatures (or `-` for individual unavailable temperatures) followed by a recognized pump state: `hwc`, `off`, `on`, or `overrun`.
+For charge tracking the pump state is decisive; a load request alone is not delivered heat. A valid `Status01` has five finite temperatures (or `-` for individual unavailable temperatures) followed by a recognized pump state: `hwc`, `off`, `on`, or `overrun`.
 
 ## PostgreSQL read and write contract
 

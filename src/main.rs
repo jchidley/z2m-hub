@@ -1,3 +1,5 @@
+mod dhw_draw;
+use dhw_draw::Balance;
 mod dhw_gap;
 mod dhw_hot;
 
@@ -263,7 +265,7 @@ struct AutomationState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum DhwChargeState {
-    /// Fully charged (crossover achieved, T1 ≥ 43°C)
+    /// Fully charged from qualified hot evidence.
     Full,
     /// Partially charged (no crossover or low T1)
     Partial,
@@ -297,9 +299,18 @@ enum ChargeObservation {
 
 #[derive(Debug, Clone, Copy)]
 enum Quantity {
-    Known,
+    Known(Balance),
     Range(RestartRange),
     Unknown,
+}
+
+impl Quantity {
+    fn litres(self) -> Option<f64> {
+        match self {
+            Self::Known(b) => Some(b.litres()),
+            _ => None,
+        }
+    }
 }
 
 /// DHW tracking state — physics-based model per dhw-cylinder-analysis.md
@@ -307,16 +318,16 @@ enum Quantity {
 struct DhwState {
     /// Runtime full capacity (config value, possibly upgraded by database autoload)
     full_litres: f64,
-    /// The draw model's point estimate, exposed and written only when Known.
-    remaining: f64,
     quantity: Quantity,
     // Phone history only, never a model/DB input. Time is the source meter sample.
     last_known: Option<(chrono::DateTime<Utc>, f64)>,
     last_sample: Option<MeterSample>,
-    /// Volume register at last charge completion (for tracking usage)
-    volume_at_reset: f64,
-    /// Previous usable meter sample, not the baseline used to calculate litres.
-    last_volume: f64,
+    /// Last usable physical heat observation; short bus faults cannot refill or erase water.
+    last_heat: Option<chrono::DateTime<Utc>>,
+    /// Draw down from the first hot crossover even before the charge ends.
+    full_candidate: Option<Balance>,
+    /// Gap-only partial credit is unsupported when water left during the charge.
+    charge_had_draw: bool,
     /// Persist a changed estimate or invalidation on the next write attempt.
     pending_write: bool,
     /// Measured lower-probe reference behind this draw-down, not a crossover flag.
@@ -341,16 +352,6 @@ struct DhwState {
     charge_end_time: Option<std::time::Instant>,
     /// Temperature-decayed effective T1 (drops 0.25°C/h in standby)
     effective_t1: f64,
-
-    // ── Draw tracking ──
-    /// HwcStorageTemp at the start of the current draw sequence
-    hwc_pre_draw: f64,
-    /// Whether we've detected the HwcStorage crash (>5°C drop during draw)
-    hwc_crash_detected: bool,
-    /// T1 at the start of the current draw sequence
-    t1_pre_draw: f64,
-    /// Whether a draw is currently active
-    drawing: bool,
 
     // ── Cached sensor readings ──
     current_t1: f64,
@@ -424,12 +425,14 @@ async fn main() {
 
     let dhw_state = Arc::new(Mutex::new(DhwState {
         full_litres: config.dhw.full_litres,
-        remaining: 0.0,
+
         quantity: Quantity::Unknown,
         last_known: None,
         last_sample: None,
-        volume_at_reset: 0.0,
-        last_volume: 0.0,
+        last_heat: None,
+        full_candidate: None,
+        charge_had_draw: false,
+
         pending_write: false,
         hot_reference_at: None,
         multical_stale: true,
@@ -440,10 +443,7 @@ async fn main() {
         hwc_at_charge_end: 0.0,
         charge_end_time: None,
         effective_t1: 0.0,
-        hwc_pre_draw: 0.0,
-        hwc_crash_detected: false,
-        t1_pre_draw: 0.0,
-        drawing: false,
+
         current_t1: 0.0,
         current_hwc: 0.0,
         charge_observation: ChargeObservation::UntrackedCharge,
@@ -514,18 +514,23 @@ async fn main() {
 
 // A recorded estimate is display history, not a new meter sample or a restart baseline.
 const PHONE_CHECKPOINT_QUERY: &str = "SELECT remaining_litres::float8, time FROM dhw
-    WHERE time <= now() AND model_version IN (2,3) AND remaining_litres >= 0
+    WHERE time <= now() AND model_version IN (2,3,4) AND remaining_litres >= 0
     AND remaining_litres < 'Infinity'::float8 ORDER BY time DESC LIMIT 1";
 
 async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value> {
+    hot_water_snapshot(state, Utc::now()).await
+}
+
+async fn hot_water_snapshot(
+    state: AppState,
+    now: chrono::DateTime<Utc>,
+) -> Json<serde_json::Value> {
     let dhw = state.dhw_state.lock().await;
-    let multical_stale = dhw.multical_stale
-        || dhw
-            .last_sample
-            .is_some_and(|sample| !sample.fresh_at(Utc::now()));
+    let multical_stale =
+        dhw.multical_stale || dhw.last_sample.is_some_and(|sample| !sample.fresh_at(now));
     let inputs_unavailable =
         multical_stale || dhw.storage_unavailable || dhw.charge_status_unavailable;
-    let estimate_unknown = inputs_unavailable || !matches!(dhw.quantity, Quantity::Known);
+    let estimate_unknown = multical_stale || dhw.quantity.litres().is_none();
     let range = match dhw.quantity {
         Quantity::Range(range) if !inputs_unavailable => Some(range.litres),
         _ => None,
@@ -533,7 +538,7 @@ async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value>
     let previous = dhw
         .last_known
         .filter(|(at, _)| {
-            let age = Utc::now() - *at;
+            let age = now - *at;
             estimate_unknown
                 && range.is_none()
                 && age >= chrono::TimeDelta::zero()
@@ -543,12 +548,12 @@ async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value>
     let need_checkpoint = estimate_unknown && range.is_none() && previous.is_none();
     let mut view = serde_json::json!({
         "last_known_estimate":previous,
-        "remaining_litres": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.remaining) },
+        "remaining_litres": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.quantity.litres()) },
         "remaining_litres_range": range,
         "full_litres": dhw.full_litres,
         "hot_reference_at": dhw.hot_reference_at.filter(|_| !estimate_unknown).map(|at|at.to_rfc3339()),
         "effective_t1": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.effective_t1) },
-        "charge_state": if estimate_unknown { "unknown".to_string() } else { dhw.charge_state.to_string() },
+        "charge_state": if estimate_unknown || inputs_unavailable { "unknown".to_string() } else { dhw.charge_state.to_string() },
         "crossover_achieved": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.crossover_achieved) },
         "t1": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.current_t1) },
         "charge_status_unavailable": dhw.charge_status_unavailable,
@@ -691,7 +696,7 @@ enum ChargeStatus {
     Unknown,
 }
 
-fn classify_charge_status(sfmode: Option<&str>, status: Option<&str>) -> ChargeStatus {
+fn classify_charge_status(status: Option<&str>) -> ChargeStatus {
     // Status01: flow;return;outside;dhw;storage;pumpstate. ebusd uses '-'
     // for an unavailable temperature; it can still report the pump state.
     let pump = status.and_then(|reply| {
@@ -705,9 +710,9 @@ fn classify_charge_status(sfmode: Option<&str>, status: Option<&str>) -> ChargeS
         let pump = fields.next()?.trim();
         fields.next().is_none().then_some(pump)
     });
-    match (sfmode, pump) {
-        (Some("load"), _) | (_, Some("hwc")) => ChargeStatus::Active,
-        (Some("auto" | "idle" | "off"), Some("off" | "on" | "overrun")) => ChargeStatus::Idle,
+    match pump {
+        Some("hwc") => ChargeStatus::Active,
+        Some("off" | "on" | "overrun") => ChargeStatus::Idle,
         _ => ChargeStatus::Unknown,
     }
 }
@@ -747,9 +752,9 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
     let status = ebusd_command("read -f -c hmu Status01")
         .await
         .unwrap_or_default();
-    let charging = classify_charge_status(Some(&sfmode), Some(&status)) == ChargeStatus::Active;
-    // A load request alone is not evidence the circuit is delivering heat to the tank.
-    let dhw_circuit_active = classify_charge_status(None, Some(&status)) == ChargeStatus::Active;
+    let dhw_circuit_active = classify_charge_status(Some(&status)) == ChargeStatus::Active;
+    // The button reflects a pending user request too; the estimator never does.
+    let charging = sfmode == "load" || dhw_circuit_active;
     let (flow_temp, return_temp) = circuit_temps(&status);
     let target_temp: f64 = ebusd_command("read -f -c 700 HwcTempDesired")
         .await
@@ -1356,9 +1361,8 @@ async fn get_hwc_storage_temp() -> Option<StorageTemp> {
 }
 
 async fn read_charge_status() -> ChargeStatus {
-    let sfmode = ebusd_command("read -f -c 700 HwcSFMode").await.ok();
     let status = ebusd_command("read -f -c hmu Status01").await.ok();
-    classify_charge_status(sfmode.as_deref(), status.as_deref())
+    classify_charge_status(status.as_deref())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1366,24 +1370,31 @@ struct DhwWriteRow {
     remaining_litres: f64,
     model_version: i32,
     t1: f64,
-    hwc_storage: f64,
+    hwc_storage: Option<f64>,
     effective_t1: f64,
     charge_state: String,
     crossover: bool,
-    bottom_zone_hot: bool,
+    bottom_zone_hot: Option<bool>,
 }
 
 fn dhw_write_row(s: &DhwState) -> DhwWriteRow {
     DhwWriteRow {
-        remaining_litres: s.remaining,
-        model_version: if s.hot_reference_at.is_some() { 3 } else { 2 },
+        remaining_litres: s
+            .quantity
+            .litres()
+            .expect("numeric checkpoint requires a balance"),
+        model_version: 4,
         t1: s.current_t1,
-        hwc_storage: s.current_hwc,
+        hwc_storage: (!s.storage_unavailable).then_some(s.current_hwc),
         effective_t1: s.effective_t1,
-        charge_state: s.charge_state.to_string(),
+        charge_state: if s.charge_status_unavailable || s.storage_unavailable {
+            "unknown".into()
+        } else {
+            s.charge_state.to_string()
+        },
         crossover: s.crossover_achieved,
         // Bottom zone is "hot" when HwcStorage is significantly above mains (~20°C)
-        bottom_zone_hot: s.current_hwc > 30.0,
+        bottom_zone_hot: (!s.storage_unavailable).then_some(s.current_hwc > 30.0),
     }
 }
 
@@ -1392,13 +1403,13 @@ async fn write_dhw_to_pg<C>(pg: &C, s: &DhwState) -> bool
 where
     C: tokio_postgres::GenericClient + Sync,
 {
-    if !matches!(s.quantity, Quantity::Known) {
+    if !matches!(s.quantity, Quantity::Known(_)) {
         // A NULL marker, not zero and not a skipped write: downstream consumers
         // must see that the older numeric estimate is no longer authoritative.
         return match pg
             .execute(
                 "INSERT INTO dhw (time, remaining_litres, model_version, charge_state)
-             VALUES (now(), NULL, 2, 'unknown')",
+             VALUES (now(), NULL, 4, 'unknown')",
                 &[],
             )
             .await
@@ -1468,109 +1479,17 @@ fn apply_standby_decay(s: &mut DhwState, cfg: &DhwConfig) {
 
 /// Determine remaining litres after a no-crossover charge ends.
 /// Uses the gap between T1 and HwcStorage to estimate thermocline state.
-fn apply_no_crossover_charge(s: &mut DhwState, cfg: &DhwConfig, t1_now: f64, hwc_now: f64) {
-    let gap = t1_now - hwc_now;
-    // The 40°C draw-down calibration is supported only for verified full charges.
-    // A gap alone can credit up to the older inflection estimate, never erase heat.
-    const INFLECTION_LITRES: f64 = 177.0;
-    let target = s.remaining.max(s.full_litres.min(INFLECTION_LITRES));
-    s.charge_state = DhwChargeState::Partial;
-    info!("DHW no-crossover charge ended: T1={t1_now:.1}, HwcS={hwc_now:.1}, gap={gap:.1}");
-
-    if gap < cfg.gap_dissolved {
-        s.remaining = target;
-        info!(
-            "  Gap <{:.1}°C → thermocline dissolved, remaining={target:.0}L",
-            cfg.gap_dissolved
-        );
-    } else if gap > cfg.gap_sharp {
-        // Sharp thermocline — remaining unchanged from before charge
-        info!(
-            "  Gap >{:.1}°C → sharp thermocline, remaining unchanged at {:.0}L",
-            cfg.gap_sharp, s.remaining
-        );
+fn partial_charge_litres(prior: f64, capacity: f64, gap: f64, cfg: &DhwConfig) -> f64 {
+    let target = prior.max(capacity.min(177.0));
+    if gap <= cfg.gap_dissolved {
+        target
+    } else if gap >= cfg.gap_sharp {
+        prior
     } else {
-        // Intermediate: credit part of the inferred refill.
-        let frac = (cfg.gap_sharp - gap) / (cfg.gap_sharp - cfg.gap_dissolved);
-        let interpolated = s.remaining + frac * (target - s.remaining);
-        s.remaining = interpolated;
-        info!("  Gap {gap:.1}°C → interpolated frac={frac:.2}, remaining={interpolated:.0}L");
+        prior + (target - prior) * (cfg.gap_sharp - gap) / (cfg.gap_sharp - cfg.gap_dissolved)
     }
 }
 
-fn apply_charge_completion(s: &mut DhwState, cfg: &DhwConfig, t1_now: f64, hwc_now: f64) {
-    let full = s.full_litres;
-    s.hot_reference_at = None;
-    s.t1_at_charge_end = t1_now;
-    s.hwc_at_charge_end = hwc_now;
-    s.charge_end_time = Some(std::time::Instant::now());
-    s.effective_t1 = t1_now;
-
-    if s.crossover_achieved {
-        s.remaining = full;
-        s.charge_state = DhwChargeState::Full;
-        info!(
-            "DHW charge complete (crossover): T1={t1_now:.1}, HwcS={hwc_now:.1} \
-             → {full:.0}L"
-        );
-    } else {
-        apply_no_crossover_charge(s, cfg, t1_now, hwc_now);
-    }
-}
-
-fn apply_draw_tracking(
-    s: &mut DhwState,
-    cfg: &DhwConfig,
-    volume_now: f64,
-    t1_now: f64,
-    hwc_now: f64,
-) {
-    if volume_now <= s.volume_at_reset {
-        return;
-    }
-
-    let drawn = volume_now - s.volume_at_reset;
-    let remaining_by_volume = (s.full_litres - drawn).max(0.0);
-    s.remaining = s.remaining.min(remaining_by_volume);
-
-    if s.drawing {
-        let hwc_drop = s.hwc_pre_draw - hwc_now;
-        if hwc_drop > cfg.hwc_crash_threshold && !s.hwc_crash_detected {
-            s.hwc_crash_detected = true;
-            let cap = cfg.vol_above_hwc;
-            if s.remaining > cap {
-                info!(
-                    "DHW HwcS crash ({hwc_drop:.1}°C): capping remaining \
-                     {:.0} → {cap:.0}L",
-                    s.remaining
-                );
-                s.remaining = cap;
-            }
-        }
-
-        let t1_drop = s.t1_pre_draw - t1_now;
-        if t1_drop > 1.5 {
-            if s.remaining > 0.0 {
-                info!("DHW T1 crashed {t1_drop:.1}°C: remaining → 0");
-            }
-            s.remaining = 0.0;
-        } else if t1_drop > 0.5 {
-            let cap = 20.0;
-            if s.remaining > cap {
-                info!(
-                    "DHW T1 dropping {t1_drop:.1}°C: capping remaining \
-                     {:.0} → {cap:.0}L",
-                    s.remaining
-                );
-                s.remaining = cap;
-            }
-        }
-    }
-}
-
-/// Decide the runtime full_litres given the config value and a recommended
-/// value from the database.  Returns `None` when the recommendation is
-/// outside sane bounds or non-positive (caller should keep the current value).
 fn apply_autoload(current: f64, recommended: f64, min: f64, max: f64) -> Option<f64> {
     if recommended >= min && recommended <= max {
         Some(current.max(recommended))
@@ -1579,123 +1498,61 @@ fn apply_autoload(current: f64, recommended: f64, min: f64, max: f64) -> Option<
     }
 }
 
-/// Reconstruct the Multical volume register reading that corresponded to
-/// the last charge-completion reset, given current sensor and persisted state.
-fn reconstruct_volume_at_reset(full_litres: f64, remaining: f64, volume_now: f64) -> f64 {
-    let already_drawn = (full_litres - remaining).max(0.0);
-    volume_now - already_drawn
-}
+// Limit the time a metered point can outlive unobserved heating.
+const HEAT_OBSERVATION_GAP: chrono::TimeDelta = chrono::TimeDelta::minutes(3);
 
-#[derive(Debug, Clone, Copy)]
-struct LiveDhwTick {
-    charge_status: ChargeStatus,
-    volume_now: f64,
-    t1_now: f64,
-    hwc_now: Option<StorageTemp>,
-    dhw_flow: f64,
-}
-
-fn invalidate_dhw(s: &mut DhwState) {
-    s.hot_reference_at = None;
-    if matches!(s.quantity, Quantity::Known) {
-        warn!("DHW estimate lost continuity; invalidating persisted litres");
-        s.pending_write = true;
-    }
-    s.quantity = Quantity::Unknown;
-}
-
-fn apply_live_dhw_tick(s: &mut DhwState, cfg: &DhwConfig, tick: LiveDhwTick) -> bool {
-    s.storage_unavailable = tick.hwc_now.is_none();
-    if let Some(hwc) = tick.hwc_now {
-        s.current_hwc = hwc.0;
-    }
-    s.charge_status_unavailable = tick.charge_status == ChargeStatus::Unknown;
-    let Some(StorageTemp(hwc_now)) = tick
-        .hwc_now
-        .filter(|_| !s.multical_stale && !s.charge_status_unavailable)
-    else {
-        break_dhw_continuity(s);
-        return s.pending_write;
-    };
-    let charging = tick.charge_status == ChargeStatus::Active;
-    s.current_t1 = tick.t1_now;
-    let mut should_write = s.pending_write;
-
-    if let Quantity::Range(range) = s.quantity {
-        if charging || !range.still_supported(tick.volume_now, tick.t1_now, hwc_now) {
-            invalidate_dhw(s);
-        }
-    }
-
-    if charging && s.charge_observation == ChargeObservation::Idle {
-        s.charge_observation = ChargeObservation::Charging;
-        s.t1_at_charge_start = tick.t1_now;
-        s.crossover_achieved = false;
-        s.charge_state = DhwChargeState::ChargingBelow;
-    }
-
-    if charging
-        && s.charge_observation == ChargeObservation::Charging
-        && !s.crossover_achieved
-        && hwc_now >= s.t1_at_charge_start
-    {
-        s.crossover_achieved = true;
-        s.charge_state = DhwChargeState::ChargingUniform;
-    }
-
-    if !charging
-        && s.charge_observation == ChargeObservation::Charging
-        && (s.crossover_achieved || matches!(s.quantity, Quantity::Known))
-    {
-        apply_charge_completion(s, cfg, tick.t1_now, hwc_now);
-        s.quantity = Quantity::Known;
-        s.volume_at_reset =
-            reconstruct_volume_at_reset(s.full_litres, s.remaining, tick.volume_now);
-        s.hwc_crash_detected = false;
-        should_write = true;
-    }
-
-    if !charging {
-        s.charge_observation = ChargeObservation::Idle;
-    }
-    if !matches!(s.quantity, Quantity::Known) {
-        return should_write;
-    }
-
-    let is_drawing = tick.dhw_flow > cfg.draw_flow_min;
-
-    if is_drawing && !s.drawing {
-        s.drawing = true;
-        s.hwc_pre_draw = hwc_now;
-        s.t1_pre_draw = tick.t1_now;
-        s.hwc_crash_detected = false;
-    }
-
-    if tick.volume_now > s.volume_at_reset {
-        let before = s.remaining;
-        apply_draw_tracking(s, cfg, tick.volume_now, tick.t1_now, hwc_now);
-        should_write |= tick.volume_now > s.last_volume || s.remaining < before;
-    }
-    s.last_volume = tick.volume_now;
-
-    if s.drawing && !is_drawing {
-        s.drawing = false;
-        should_write = true;
-    }
-
-    if !charging && !s.drawing {
-        apply_standby_decay(s, cfg);
-    }
-
-    should_write
+fn forget_charge(s: &mut DhwState) {
+    s.charge_observation = ChargeObservation::UntrackedCharge;
+    s.crossover_achieved = false;
+    s.full_candidate = None;
 }
 
 fn break_dhw_continuity(s: &mut DhwState) {
-    invalidate_dhw(s);
-    s.charge_observation = ChargeObservation::UntrackedCharge;
-    s.crossover_achieved = false;
-    s.drawing = false;
+    s.pending_write |= s.quantity.litres().is_some();
+    s.quantity = Quantity::Unknown;
+    s.hot_reference_at = None;
     s.charge_end_time = None;
+    forget_charge(s);
+}
+
+fn advance_intermediate_rows(s: &mut DhwState, cfg: &DhwConfig, rows: &[MeterSample]) -> bool {
+    let (Some(old), Some((_, earlier))) = (s.last_sample, rows.split_last()) else {
+        return false;
+    };
+    let mut write = false;
+    for &m in earlier.iter().filter(|m| m.time > old.time) {
+        let p = s.last_sample.unwrap();
+        if !m.follows(p) {
+            break_dhw_continuity(s);
+            return s.pending_write;
+        }
+        if s.charge_observation == ChargeObservation::Charging
+            && (m.flow != Some(0.) || p.volume != m.volume)
+        {
+            s.charge_had_draw = true;
+        }
+        if let Quantity::Known(b) = &mut s.quantity {
+            let before = b.litres();
+            if !b.advance(m, None, cfg) {
+                break_dhw_continuity(s);
+                return s.pending_write;
+            }
+            write |= before != b.litres()
+                || p.volume != m.volume
+                || (p.flow != Some(0.) && m.flow == Some(0.));
+        }
+        if let Some(b) = &mut s.full_candidate {
+            if !b.advance(m, None, cfg) {
+                forget_charge(s);
+            }
+        }
+        if matches!(s.quantity, Quantity::Range(_)) && (p.volume != m.volume || m.flow != Some(0.))
+        {
+            s.quantity = Quantity::Unknown;
+        }
+        s.last_sample = Some(m);
+    }
+    write
 }
 
 fn apply_dhw_sample(
@@ -1703,40 +1560,144 @@ fn apply_dhw_sample(
     cfg: &DhwConfig,
     sample: Option<MeterSample>,
     now: chrono::DateTime<Utc>,
-    charge_status: ChargeStatus,
-    hwc_now: Option<StorageTemp>,
+    status: ChargeStatus,
+    lower: Option<StorageTemp>,
 ) -> bool {
-    s.multical_timestamp = sample
-        .map(|m| m.time.to_rfc3339())
-        .unwrap_or_else(|| s.multical_timestamp.clone());
-    let usable = sample.filter(|m| m.fresh_at(now) && m.inputs().is_some());
-    s.multical_stale = usable.is_none();
-    if matches!((s.last_sample, usable), (Some(prev), Some(cur)) if !cur.follows(prev)) {
+    let lower = lower.map(|v| v.0);
+    s.storage_unavailable = lower.is_none();
+    s.charge_status_unavailable = status == ChargeStatus::Unknown;
+    if let Some(v) = lower {
+        s.current_hwc = v;
+    }
+    if let Some(m) = sample {
+        s.multical_timestamp = m.time.to_rfc3339();
+    }
+    let previous = s.last_sample;
+    s.last_sample = sample.filter(|m| m.fresh_at(now) && m.inputs().is_some());
+    s.multical_stale = s.last_sample.is_none();
+    let Some(m) = s.last_sample else {
+        break_dhw_continuity(s);
+        return s.pending_write;
+    };
+    let (volume, t1, flow) = m.inputs().unwrap();
+    s.current_t1 = t1;
+    if previous.is_some_and(|p| !m.follows(p) || (p.time == m.time && m.inputs() != p.inputs()))
+        || s.last_heat.is_some_and(|t| now - t > HEAT_OBSERVATION_GAP)
+    {
         break_dhw_continuity(s);
     }
-    s.last_sample = usable;
-    let (volume_now, t1_now, dhw_flow) = usable.and_then(MeterSample::inputs).unwrap_or_default();
-    apply_live_dhw_tick(
-        s,
-        cfg,
-        LiveDhwTick {
-            charge_status,
-            hwc_now,
-            volume_now,
-            t1_now,
-            dhw_flow,
-        },
-    )
+    let heat = lower.filter(|_| status != ChargeStatus::Unknown);
+    if heat.is_some() {
+        s.last_heat = Some(now);
+    }
+    let previous_flow = previous.and_then(MeterSample::inputs).map_or(0., |v| v.2);
+    let stepped = previous
+        .and_then(MeterSample::inputs)
+        .is_some_and(|v| volume > v.0);
+    let overlap = flow > 0. || previous_flow > 0. || stepped;
+    if let Quantity::Range(range) = s.quantity {
+        if flow > 0.
+            || status != ChargeStatus::Idle
+            || !lower.is_some_and(|v| range.still_supported(volume, t1, v))
+        {
+            s.quantity = Quantity::Unknown;
+        }
+    }
+    let before = s.quantity.litres();
+    if let Quantity::Known(b) = &mut s.quantity {
+        if !b.advance(m, lower, cfg) {
+            break_dhw_continuity(s);
+            return s.pending_write;
+        }
+    }
+    if let Some(candidate) = &mut s.full_candidate {
+        if !candidate.advance(m, lower, cfg) {
+            forget_charge(s);
+        }
+    }
+    let mut write = s.pending_write
+        || (before.is_some()
+            && (s.quantity.litres() != before || stepped || (previous_flow > 0. && flow == 0.)));
+    let Some(hwc) = heat else {
+        // We can still account for this water; an unwitnessed charge earns no credit.
+        forget_charge(s);
+        return write;
+    };
+    match status {
+        ChargeStatus::Active => {
+            if s.charge_observation == ChargeObservation::Idle {
+                s.charge_had_draw = false;
+                s.t1_at_charge_start = t1;
+                s.charge_observation = ChargeObservation::Charging;
+                s.crossover_achieved = false;
+                s.full_candidate = None;
+            }
+            if s.charge_observation == ChargeObservation::Charging {
+                s.charge_had_draw |= overlap;
+                if !s.crossover_achieved
+                    && hwc >= s.t1_at_charge_start
+                    && hwc >= 45.
+                    && t1 >= 44.
+                    && !overlap
+                {
+                    s.crossover_achieved = true;
+                    s.full_candidate = Balance::new(m, s.full_litres);
+                }
+            }
+            s.charge_state = if s.crossover_achieved {
+                DhwChargeState::ChargingUniform
+            } else {
+                DhwChargeState::ChargingBelow
+            };
+        }
+        ChargeStatus::Idle => {
+            if s.charge_observation == ChargeObservation::Charging {
+                if let Some(candidate) = s.full_candidate.take().filter(|_| hwc >= 45. && t1 >= 44.)
+                {
+                    s.quantity = Quantity::Known(candidate);
+                    s.charge_state = if candidate.litres() == s.full_litres {
+                        DhwChargeState::Full
+                    } else {
+                        DhwChargeState::Partial
+                    };
+                    write = true;
+                } else if let Quantity::Known(b) = &mut s.quantity {
+                    // Never use the partial-charge gap to cancel a measured draw on this tick.
+                    if !s.charge_had_draw && !overlap && t1 >= 44. && hwc >= 40. {
+                        b.credit_charge(partial_charge_litres(
+                            b.litres(),
+                            s.full_litres,
+                            t1 - hwc,
+                            cfg,
+                        ));
+                    }
+                    s.charge_state = DhwChargeState::Partial;
+                    s.crossover_achieved = false;
+                    write = true;
+                }
+                s.hot_reference_at = None;
+                s.t1_at_charge_end = t1;
+                s.hwc_at_charge_end = hwc;
+                s.effective_t1 = t1;
+                s.charge_end_time = Some(std::time::Instant::now());
+            } else if s.charge_observation == ChargeObservation::UntrackedCharge {
+                // Missing charge end: don't keep advertising "charging" once independently idle.
+                s.charge_state = DhwChargeState::Standby;
+            }
+            s.charge_observation = ChargeObservation::Idle;
+            if flow == 0. {
+                apply_standby_decay(s, cfg);
+            }
+        }
+        ChargeStatus::Unknown => unreachable!("validated above"),
+    }
+    write
 }
 
-fn apply_hot_reference(s: &mut DhwState, meter: MeterSample, r: dhw_hot::Reference) {
-    let (volume, _, _) = meter.inputs().expect("validated hot reference endpoint");
+fn apply_hot_reference(s: &mut DhwState, r: dhw_hot::Reference, b: Balance) {
     s.hot_reference_at = Some(r.at);
-    s.volume_at_reset = r.volume;
-    s.last_volume = volume;
-    s.remaining = (s.full_litres - (volume - r.volume)).clamp(0.0, s.full_litres);
-    s.quantity = Quantity::Known;
-    s.charge_state = if volume == r.volume {
+    s.quantity = Quantity::Known(b);
+    s.charge_state = if b.litres() == s.full_litres {
         DhwChargeState::Full
     } else {
         DhwChargeState::Partial
@@ -1749,22 +1710,21 @@ fn apply_hot_reference(s: &mut DhwState, meter: MeterSample, r: dhw_hot::Referen
         .ok()
         .and_then(|age| std::time::Instant::now().checked_sub(age));
     s.crossover_achieved = false;
-    s.hwc_crash_detected = false;
-    info!("DHW hot lower reference at {}: lower {:.1}°C, outlet {:.1}°C, {:.0} L drawn, estimate {:.0} L",r.at,r.lower,r.t1,volume-r.volume,s.remaining);
+    info!(
+        "DHW reference {} (register {:.2} L): {:.1} L at meter time {}",
+        r.at,
+        r.volume,
+        b.litres(),
+        b.sample().time
+    );
 }
 
 fn remember_phone_estimate(s: &mut DhwState, now: chrono::DateTime<Utc>) {
-    if matches!(s.quantity, Quantity::Known)
-        && !s.storage_unavailable
-        && !s.multical_stale
-        && !s.charge_status_unavailable
-    {
-        if let Some(sample) = s
-            .last_sample
-            .filter(|m| m.fresh_at(now) && m.inputs().is_some())
-        {
-            s.last_known = Some((sample.time, s.remaining));
-        }
+    if let (Some(q), Some(m)) = (
+        s.quantity.litres(),
+        s.last_sample.filter(|m| m.fresh_at(now)),
+    ) {
+        s.last_known = Some((m.time, q));
     }
 }
 
@@ -1825,6 +1785,8 @@ async fn dhw_tracking_loop(
 
     let mut first = true;
     let mut recent_charge = None;
+    let mut previous_status = ChargeStatus::Unknown;
+    let mut next_replay = tokio::time::Instant::now();
     let mut interval = tokio::time::interval(POLL_PERIOD);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1832,18 +1794,20 @@ async fn dhw_tracking_loop(
         let (sample, charge_status, hwc) = tokio::join!(
             tokio::time::timeout(IO_TIMEOUT, async {
                 let client = pg.connect().await?;
-                dhw_gap::latest_meter(&client).await
+                dhw_gap::poll_window(&client).await
             }),
             tokio::time::timeout(IO_TIMEOUT, read_charge_status()),
             tokio::time::timeout(IO_TIMEOUT, get_hwc_storage_temp()),
         );
-        let sample = sample.ok().and_then(|result| match result {
-            Ok(sample) => sample,
+        let window = sample.ok().and_then(|result| match result {
+            Ok(rows) => Some(rows),
             Err(e) => {
                 warn!("DHW Multical read failed: {e}");
                 None
             }
         });
+        let window = window.unwrap_or_default();
+        let sample = window.last().copied();
         let charge_status = charge_status.unwrap_or(ChargeStatus::Unknown);
         let hwc = hwc.ok().flatten();
 
@@ -1877,41 +1841,41 @@ async fn dhw_tracking_loop(
 
         let now = Utc::now();
         let mut s = state.lock().await;
-        let mut should_write = apply_dhw_sample(&mut s, cfg, sample, now, charge_status, hwc);
-        if charge_status == ChargeStatus::Active {
+        let mut should_write = advance_intermediate_rows(&mut s, cfg, &window);
+        should_write |= apply_dhw_sample(&mut s, cfg, sample, now, charge_status, hwc);
+        if charge_status == ChargeStatus::Active && previous_status != ChargeStatus::Active {
             recent_charge = Some(now);
         }
+        previous_status = charge_status;
         if s.crossover_achieved
-            && matches!(s.quantity, Quantity::Known)
+            && s.quantity.litres().is_some()
             && charge_status == ChargeStatus::Idle
         {
             recent_charge = None;
         }
-        // Recover from independent thermal and draw history, not from an older
-        // litres row. Never re-anchor an ordinary known draw-down as it proceeds.
-        if let (Some(meter), Some(StorageTemp(lower)), ChargeStatus::Idle) =
-            (sample, hwc, charge_status)
-        {
-            if (!matches!(s.quantity, Quantity::Known) || recent_charge.is_some())
-                && dhw_hot::eligible(meter, now, lower)
-                && !s.drawing
+        if let Some(meter) = sample.filter(|m| m.fresh_at(now) && m.inputs().is_some()) {
+            if charge_status == ChargeStatus::Idle
+                && hwc.is_some()
+                && (s.quantity.litres().is_none() || recent_charge.is_some())
+                && tokio::time::Instant::now() >= next_replay
             {
+                next_replay = tokio::time::Instant::now() + Duration::from_secs(60);
                 let capacity = s.full_litres;
                 drop(s);
                 let found = tokio::time::timeout(IO_TIMEOUT, async {
                     let client = pg.connect().await?;
-                    dhw_hot::lookup(&client, meter, lower, capacity).await
+                    dhw_hot::recover(&client, meter, cfg, capacity).await
                 })
                 .await;
                 s = state.lock().await;
                 match found {
-                    Ok(Ok(Some(r)))
+                    Ok(Ok(Some((r, b))))
                         if meter.fresh_at(Utc::now())
                             && recent_charge.is_none_or(|charge| {
                                 r.at >= charge - chrono::TimeDelta::seconds(60)
                             }) =>
                     {
-                        apply_hot_reference(&mut s, meter, r);
+                        apply_hot_reference(&mut s, r, b);
                         recent_charge = None;
                         should_write = true;
                     }
@@ -2182,16 +2146,31 @@ mod tests {
         }
     }
 
+    impl DhwState {
+        fn set_point(&mut self, m: MeterSample, litres: f64) {
+            self.quantity = Quantity::Known(Balance::new(m, litres).unwrap());
+        }
+        fn test_litres(&mut self, litres: f64) {
+            self.set_point(
+                self.last_sample
+                    .unwrap_or_else(|| sample(Utc::now(), 1000., 50.)),
+                litres,
+            );
+        }
+    }
+
     /// Build a DhwState with sensible defaults for testing
     fn test_state() -> DhwState {
         DhwState {
             full_litres: 177.0,
-            remaining: 100.0,
-            quantity: Quantity::Known,
+
+            quantity: Quantity::Known(Balance::new(sample(Utc::now(), 1000., 50.), 100.).unwrap()),
             last_known: None,
             last_sample: None,
-            volume_at_reset: 0.0,
-            last_volume: 0.0,
+            last_heat: None,
+            full_candidate: None,
+            charge_had_draw: false,
+
             pending_write: false,
             hot_reference_at: None,
             multical_stale: false,
@@ -2202,10 +2181,7 @@ mod tests {
             hwc_at_charge_end: 48.0,
             charge_end_time: None,
             effective_t1: 50.0,
-            hwc_pre_draw: 48.0,
-            hwc_crash_detected: false,
-            t1_pre_draw: 50.0,
-            drawing: false,
+
             current_t1: 50.0,
             current_hwc: 48.0,
             charge_observation: ChargeObservation::Idle,
@@ -2213,60 +2189,6 @@ mod tests {
             storage_unavailable: false,
             charge_state: DhwChargeState::Full,
         }
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn pg_hot_lower_replay_survives_restart_without_refilling_a_draw() {
-        let mut client = real_pg_client().await;
-        let pg = client.transaction().await.unwrap();
-        pg.batch_execute("CREATE TEMP TABLE dhw (LIKE dhw);
-          CREATE TEMP TABLE multical (LIKE multical);
-          CREATE TEMP TABLE ebusd_poll_text(time timestamptz,field text,value text);
-          CREATE TEMP TABLE ebusd_poll(time timestamptz,field text,value float8);
-          INSERT INTO ebusd_poll_text VALUES(now()-interval '140 seconds','Statuscode','Warm_Water_Compressor_active');
-          INSERT INTO ebusd_poll SELECT now()-i*interval '1 second','HwcStorageTemp',
-             CASE WHEN i>=110 THEN 44.5 ELSE 45.0 END FROM generate_series(10,130,30)i;
-          INSERT INTO multical(time,dhw_volume_v1,dhw_t1,dhw_flow) SELECT now()-i*interval '1 second',
-             CASE WHEN i>40 THEN 140050.0 ELSE 140060.0 END,46.3,CASE WHEN i=40 THEN 407 ELSE 0 END FROM generate_series(0,130,10)i;
-          INSERT INTO dhw(time,remaining_litres,charge_state) VALUES(now()-interval '20 seconds',NULL,'unknown');").await.unwrap();
-        let end = dhw_gap::latest_meter(&pg).await.unwrap().unwrap();
-        let r = dhw_hot::lookup(&pg, end, 44.5, 220.0)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut s = test_state();
-        s.full_litres = 220.0;
-        apply_hot_reference(&mut s, end, r);
-        assert_eq!(s.remaining, 210.0);
-        assert_eq!(dhw_write_row(&s).model_version, 3);
-        assert_eq!(s.hot_reference_at, Some(r.at));
-        assert!(!s.crossover_achieved);
-        assert_eq!(s.charge_state, DhwChargeState::Partial);
-        let idle = LiveDhwTick {
-            charge_status: ChargeStatus::Idle,
-            volume_now: 140060.,
-            t1_now: 46.3,
-            hwc_now: Some(StorageTemp(45.)),
-            dhw_flow: 0.0,
-        };
-        assert!(!apply_live_dhw_tick(&mut s, &test_cfg(), idle));
-        assert!(apply_live_dhw_tick(
-            &mut s,
-            &test_cfg(),
-            LiveDhwTick {
-                volume_now: 140070.,
-                ..idle
-            }
-        ));
-        assert_eq!(s.remaining, 200.0);
-        // A cap is negative evidence even across a restart.
-        pg.batch_execute("INSERT INTO dhw(time,remaining_litres,charge_state) VALUES(now()-interval '15 seconds',20,'partial');").await.unwrap();
-        assert!(dhw_hot::lookup(&pg, end, 45., 220.)
-            .await
-            .unwrap()
-            .is_none());
-        pg.rollback().await.unwrap();
     }
 
     fn test_automation_state() -> Arc<Mutex<AutomationState>> {
@@ -2667,328 +2589,14 @@ mod tests {
         (server, client)
     }
 
-    // ── apply_no_crossover_charge tests ─────────────────────────────────
-
-    // @lat: [[tests#DHW no crossover#Dissolved thermocline credits the inferred refill]]
     #[test]
-    fn no_crossover_dissolved_thermocline_credits_inferred_refill() {
+    // @lat: [[tests#DHW no crossover#Partial credit uses the calibrated gap boundaries]]
+    fn partial_credit_interpolates_but_never_claims_calibrated_full() {
         let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = 80.0;
-
-        // gap = 45 - 44 = 1.0 < gap_dissolved(1.5) → full
-        apply_no_crossover_charge(&mut s, &cfg, 45.0, 44.0);
-
-        assert_eq!(s.remaining, 177.0);
-        assert_eq!(s.charge_state, DhwChargeState::Partial);
-    }
-
-    // @lat: [[tests#DHW no crossover#Sharp thermocline preserves prior remaining]]
-    #[test]
-    fn no_crossover_sharp_thermocline_preserves_remaining() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = 80.0;
-
-        // gap = 48 - 44 = 4.0 > gap_sharp(3.5) → remaining unchanged
-        apply_no_crossover_charge(&mut s, &cfg, 48.0, 44.0);
-
-        assert_eq!(s.remaining, 80.0);
-        assert_eq!(s.charge_state, DhwChargeState::Partial);
-    }
-
-    // @lat: [[tests#DHW no crossover#Intermediate gap interpolates toward the inferred refill]]
-    #[test]
-    fn no_crossover_intermediate_interpolates() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = 80.0;
-
-        // gap = 46 - 43.5 = 2.5, between dissolved(1.5) and sharp(3.5)
-        // frac = (3.5 - 2.5) / (3.5 - 1.5) = 1.0 / 2.0 = 0.5
-        // interpolated = 80 + 0.5 * (177 - 80) = 80 + 48.5 = 128.5
-        apply_no_crossover_charge(&mut s, &cfg, 46.0, 43.5);
-
-        assert!((s.remaining - 128.5).abs() < 0.01);
-        assert_eq!(s.charge_state, DhwChargeState::Partial);
-    }
-
-    // @lat: [[tests#DHW no crossover#Dissolved boundary stays on interpolation path]]
-    #[test]
-    fn no_crossover_at_dissolved_boundary() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = 60.0;
-
-        // gap = exactly gap_dissolved (1.5) → should be full (gap < is strict, so 1.5 is NOT < 1.5)
-        // Actually gap < 1.5 is false when gap == 1.5, so it falls to intermediate
-        // frac = (3.5 - 1.5) / (3.5 - 1.5) = 1.0
-        // interpolated = 60 + 1.0 * (177 - 60) = 177
-        apply_no_crossover_charge(&mut s, &cfg, 45.0, 43.5);
-
-        assert!((s.remaining - 177.0).abs() < 0.01);
-        assert_eq!(s.charge_state, DhwChargeState::Partial);
-    }
-
-    // @lat: [[tests#DHW no crossover#Sharp boundary keeps prior litres without full reset]]
-    #[test]
-    fn no_crossover_at_sharp_boundary() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = 60.0;
-
-        // gap = exactly gap_sharp (3.5) → not > 3.5, falls to intermediate
-        // frac = (3.5 - 3.5) / (3.5 - 1.5) = 0.0
-        // interpolated = 60 + 0.0 * (177 - 60) = 60
-        apply_no_crossover_charge(&mut s, &cfg, 47.0, 43.5);
-
-        assert!((s.remaining - 60.0).abs() < 0.01);
-        assert_eq!(s.charge_state, DhwChargeState::Partial);
-    }
-
-    // @lat: [[tests#DHW no crossover#Dissolved gap can recover from zero remaining]]
-    #[test]
-    fn no_crossover_zero_remaining_recovers_inferred_refill() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = 0.0;
-
-        // Dissolved thermocline should set to full even from 0
-        apply_no_crossover_charge(&mut s, &cfg, 44.0, 43.0);
-
-        assert_eq!(s.remaining, 177.0);
-        assert_eq!(s.charge_state, DhwChargeState::Partial);
-    }
-
-    // ── apply_charge_completion tests ───────────────────────────────────
-
-    // @lat: [[tests#DHW charge completion#Crossover completion restores full litres and full state]]
-    #[test]
-    fn charge_completion_with_crossover_restores_full_litres_and_full_state() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = 45.0;
-        s.full_litres = 177.0;
-        s.crossover_achieved = true;
-        s.charge_state = DhwChargeState::ChargingUniform;
-
-        apply_charge_completion(&mut s, &cfg, 49.0, 46.0);
-
-        assert_eq!(s.remaining, 177.0);
-        assert_eq!(s.charge_state, DhwChargeState::Full);
-        assert_eq!(s.t1_at_charge_end, 49.0);
-        assert_eq!(s.hwc_at_charge_end, 46.0);
-        assert_eq!(s.effective_t1, 49.0);
-        assert!(s.charge_end_time.is_some());
-    }
-
-    // @lat: [[tests#DHW charge completion#Charge completion without crossover falls back to the gap model]]
-    #[test]
-    fn charge_completion_without_crossover_uses_gap_model() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = 80.0;
-        s.crossover_achieved = false;
-        s.charge_state = DhwChargeState::ChargingBelow;
-
-        apply_charge_completion(&mut s, &cfg, 46.0, 43.5);
-
-        assert!((s.remaining - 128.5).abs() < 0.01);
-        assert_eq!(s.charge_state, DhwChargeState::Partial);
-        assert_eq!(s.t1_at_charge_end, 46.0);
-        assert_eq!(s.hwc_at_charge_end, 43.5);
-        assert_eq!(s.effective_t1, 46.0);
-        assert!(s.charge_end_time.is_some());
-    }
-
-    // ── apply_draw_tracking tests ───────────────────────────────────────
-
-    // @lat: [[tests#DHW draw tracking#Volume draw alone reduces remaining litres]]
-    #[test]
-    fn draw_tracking_volume_only_reduces_remaining() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 120.0;
-        s.volume_at_reset = 1000.0;
-        s.drawing = false;
-
-        apply_draw_tracking(&mut s, &cfg, 1025.0, 50.0, 48.0);
-
-        assert_eq!(s.remaining, 120.0_f64.min(177.0 - 25.0));
-        assert!(!s.hwc_crash_detected);
-    }
-
-    // @lat: [[tests#DHW draw tracking#Hwc storage crash caps remaining at the upper sensor volume]]
-    #[test]
-    fn draw_tracking_hwc_crash_caps_remaining_at_upper_sensor_volume() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 170.0;
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 50.0;
-        s.hwc_crash_detected = false;
-        s.t1_pre_draw = 50.0;
-
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 49.8, 44.0);
-
-        assert_eq!(s.remaining, cfg.vol_above_hwc);
-        assert!(s.hwc_crash_detected);
-    }
-
-    // @lat: [[tests#DHW draw tracking#A repeated Hwc storage crash does not reapply the cap logic]]
-    #[test]
-    fn draw_tracking_repeated_hwc_crash_does_not_reapply_cap_logic() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 160.0;
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 50.0;
-        s.hwc_crash_detected = true;
-        s.t1_pre_draw = 50.0;
-
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 49.8, 44.0);
-
-        assert_eq!(s.remaining, 160.0_f64.min(177.0 - 10.0));
-        assert!(s.hwc_crash_detected);
-    }
-
-    // @lat: [[tests#DHW draw tracking#A moderate T1 drop caps remaining at twenty litres]]
-    #[test]
-    fn draw_tracking_moderate_t1_drop_caps_remaining_at_twenty_litres() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 150.0;
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 48.0;
-        s.t1_pre_draw = 50.0;
-
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 49.0, 47.5);
-
-        assert_eq!(s.remaining, 20.0);
-    }
-
-    // @lat: [[tests#DHW draw tracking#A severe T1 drop forces remaining to zero]]
-    #[test]
-    fn draw_tracking_severe_t1_drop_forces_remaining_to_zero() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 150.0;
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 48.0;
-        s.t1_pre_draw = 50.0;
-
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 48.4, 47.5);
-
-        assert_eq!(s.remaining, 0.0);
-    }
-
-    // @lat: [[tests#DHW draw tracking#A T1 drop exactly at one point five degrees stays on the twenty litre cap]]
-    #[test]
-    fn draw_tracking_t1_drop_at_one_point_five_degrees_stays_on_twenty_litre_cap() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 150.0;
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 48.0;
-        s.t1_pre_draw = 50.0;
-
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 48.5, 47.5);
-
-        assert_eq!(s.remaining, 20.0);
-    }
-
-    // @lat: [[tests#DHW draw tracking#A severe T1 drop overrides a Hwc crash cap]]
-    #[test]
-    fn draw_tracking_severe_t1_drop_overrides_hwc_crash_cap() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 170.0;
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 50.0;
-        s.hwc_crash_detected = false;
-        s.t1_pre_draw = 50.0;
-
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 48.0, 44.0);
-
-        assert_eq!(s.remaining, 0.0);
-        assert!(s.hwc_crash_detected);
-    }
-
-    // @lat: [[tests#DHW draw tracking#Hwc storage crash sets detected flag when remaining already within cap]]
-    #[test]
-    fn draw_tracking_hwc_crash_sets_flag_when_remaining_already_within_cap() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 100.0; // already < vol_above_hwc (148.0)
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 50.0;
-        s.hwc_crash_detected = false;
-        s.t1_pre_draw = 50.0;
-
-        // hwc_drop = 50.0 - 44.0 = 6.0 > 5.0 → crash fires for first time
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 49.8, 44.0);
-
-        assert!(s.hwc_crash_detected, "crash flag must be armed");
-        // remaining was 100.0 → volume draw reduces by 10L → 100.0.min(167.0) = 100.0
-        // crash fires but remaining (100.0) is already below cap (148.0), so no change
-        assert_eq!(
-            s.remaining, 100.0,
-            "remaining must not be raised to cap when already within it"
-        );
-    }
-
-    // @lat: [[tests#DHW draw tracking#Severe T1 drop is idempotent when remaining is already zero]]
-    #[test]
-    fn draw_tracking_severe_t1_drop_is_idempotent_when_remaining_already_zero() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 0.0;
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 48.0;
-        s.t1_pre_draw = 50.0;
-
-        // t1_drop = 50.0 - 47.9 = 2.1 > 1.5 → severe
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 47.9, 47.5);
-
-        assert_eq!(s.remaining, 0.0, "remaining must stay at zero");
-    }
-
-    // @lat: [[tests#DHW draw tracking#Moderate T1 drop does not raise remaining when already below twenty litres]]
-    #[test]
-    fn draw_tracking_moderate_t1_drop_does_not_raise_remaining_when_already_below_cap() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.full_litres = 177.0;
-        s.remaining = 15.0; // already below 20L cap
-        s.volume_at_reset = 1000.0;
-        s.drawing = true;
-        s.hwc_pre_draw = 48.0;
-        s.t1_pre_draw = 50.0;
-
-        // t1_drop = 50.0 - 49.0 = 1.0, > 0.5 and <= 1.5 → moderate
-        apply_draw_tracking(&mut s, &cfg, 1010.0, 49.0, 47.5);
-
-        assert_eq!(
-            s.remaining, 15.0,
-            "remaining must not be raised by the 20L cap"
-        );
+        for (gap, expected) in [(1., 177.), (1.5, 177.), (2.5, 128.5), (3.5, 80.), (4., 80.)] {
+            assert_eq!(partial_charge_litres(80., 220., gap, &cfg), expected);
+        }
+        assert_eq!(partial_charge_litres(200., 220., 1., &cfg), 200.);
     }
 
     // ── apply_standby_decay tests ───────────────────────────────────────
@@ -3260,24 +2868,18 @@ gap_dissolved = 2.0
     #[test]
     fn status01_hwc_suffix_marks_charging() {
         let status = "50.0;37.5;8.0;55.0;49.0;hwc";
-        assert_eq!(
-            classify_charge_status(Some("auto"), Some(status)),
-            ChargeStatus::Active
-        );
+        assert_eq!(classify_charge_status(Some(status)), ChargeStatus::Active);
         assert_eq!(
             circuit_temps(status),
             (Some(StorageTemp(50.0)), Some(StorageTemp(37.5)))
         );
     }
 
-    // @lat: [[tests#eBUS interface#Sfmode load marks charging without hwc suffix]]
+    // @lat: [[tests#eBUS interface#Boost request is not delivered heat]]
     #[test]
-    fn sfmode_load_marks_charging_without_hwc_suffix() {
+    fn pump_off_does_not_indicate_a_charge() {
         let status = "50.0;36.0;8.0;55.0;49.0;off";
-        assert_eq!(
-            classify_charge_status(Some("load"), Some(status)),
-            ChargeStatus::Active
-        );
+        assert_eq!(classify_charge_status(Some(status)), ChargeStatus::Idle);
         assert_eq!(
             circuit_temps(status),
             (Some(StorageTemp(50.0)), Some(StorageTemp(36.0)))
@@ -3365,18 +2967,15 @@ gap_dissolved = 2.0
         );
     }
 
-    // @lat: [[tests#eBUS interface#Charging helper treats either sfmode load or Status01 hwc as charging]]
+    // @lat: [[tests#eBUS interface#Charging helper reads physical pump mode]]
     #[tokio::test]
-    async fn charging_helper_treats_either_sfmode_load_or_status01_hwc_as_charging() {
+    async fn charging_helper_reads_physical_pump_mode() {
         let _guard = dhw_http_test_lock().lock().await;
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let responses = Arc::new(std::collections::HashMap::from([
-            ("read -f -c 700 HwcSFMode".to_string(), "auto".to_string()),
-            (
-                "read -f -c hmu Status01".to_string(),
-                "50.0;37.5;8.0;55.0;49.0;hwc".to_string(),
-            ),
-        ]));
+        let responses = Arc::new(std::collections::HashMap::from([(
+            "read -f -c hmu Status01".to_string(),
+            "50.0;37.5;8.0;55.0;49.0;hwc".to_string(),
+        )]));
         let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
 
         assert_eq!(read_charge_status().await, ChargeStatus::Active);
@@ -3384,20 +2983,14 @@ gap_dissolved = 2.0
         ebusd.await.expect("ebusd task");
         assert_eq!(
             commands.lock().expect("recorded commands mutex").as_slice(),
-            &[
-                "read -f -c 700 HwcSFMode".to_string(),
-                "read -f -c hmu Status01".to_string(),
-            ]
+            &["read -f -c hmu Status01".to_string(),]
         );
 
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let responses = Arc::new(std::collections::HashMap::from([
-            ("read -f -c 700 HwcSFMode".to_string(), "idle".to_string()),
-            (
-                "read -f -c hmu Status01".to_string(),
-                "50.0;37.5;8.0;55.0;49.0;off".to_string(),
-            ),
-        ]));
+        let responses = Arc::new(std::collections::HashMap::from([(
+            "read -f -c hmu Status01".to_string(),
+            "50.0;37.5;8.0;55.0;49.0;off".to_string(),
+        )]));
         let ebusd = spawn_ebusd_test_server(responses, commands.clone()).await;
 
         assert_eq!(read_charge_status().await, ChargeStatus::Idle);
@@ -3405,10 +2998,7 @@ gap_dissolved = 2.0
         ebusd.await.expect("ebusd task");
         assert_eq!(
             commands.lock().expect("recorded commands mutex").as_slice(),
-            &[
-                "read -f -c 700 HwcSFMode".to_string(),
-                "read -f -c hmu Status01".to_string(),
-            ]
+            &["read -f -c hmu Status01".to_string(),]
         );
     }
 
@@ -3418,7 +3008,7 @@ gap_dissolved = 2.0
     #[test]
     fn dhw_write_row_maps_all_dhw_columns_from_state() {
         let mut s = test_state();
-        s.remaining = 134.5;
+        s.test_litres(134.5);
         s.current_t1 = 51.23;
         s.current_hwc = 47.89;
         s.effective_t1 = 49.67;
@@ -3431,13 +3021,13 @@ gap_dissolved = 2.0
             row,
             DhwWriteRow {
                 remaining_litres: 134.5,
-                model_version: 2,
+                model_version: 4,
                 t1: 51.23,
-                hwc_storage: 47.89,
+                hwc_storage: Some(47.89),
                 effective_t1: 49.67,
                 charge_state: "full".to_string(),
                 crossover: true,
-                bottom_zone_hot: true,
+                bottom_zone_hot: Some(true),
             }
         );
     }
@@ -3448,13 +3038,13 @@ gap_dissolved = 2.0
         let mut s = test_state();
 
         s.current_hwc = 30.1;
-        assert!(dhw_write_row(&s).bottom_zone_hot);
+        assert_eq!(dhw_write_row(&s).bottom_zone_hot, Some(true));
 
         s.current_hwc = 30.0;
-        assert!(!dhw_write_row(&s).bottom_zone_hot);
+        assert_eq!(dhw_write_row(&s).bottom_zone_hot, Some(false));
 
         s.current_hwc = 20.0;
-        assert!(!dhw_write_row(&s).bottom_zone_hot);
+        assert_eq!(dhw_write_row(&s).bottom_zone_hot, Some(false));
     }
 
     // @lat: [[tests#PostgreSQL interface#Charge state strings match dhw schema values]]
@@ -3567,37 +3157,6 @@ gap_dissolved = 2.0
 
     // ── Volume-at-reset reconstruction (pre-migration regression) ───
 
-    // @lat: [[tests#DHW startup#Volume at reset reconstructs from drawn volume]]
-    #[test]
-    fn volume_at_reset_reconstructs_from_drawn_volume() {
-        // 66L drawn from 177L full → volume_at_reset should be 66L before current reading
-        assert_eq!(reconstruct_volume_at_reset(177.0, 111.0, 1000.0), 934.0);
-    }
-
-    // @lat: [[tests#DHW startup#Volume at reset at full capacity gives current volume]]
-    #[test]
-    fn volume_at_reset_at_full_capacity_gives_current_volume() {
-        // remaining == full → nothing drawn → reset == current register
-        assert_eq!(reconstruct_volume_at_reset(177.0, 177.0, 1000.0), 1000.0);
-    }
-
-    // @lat: [[tests#DHW startup#Volume at reset clamps negative drawn to zero]]
-    #[test]
-    fn volume_at_reset_clamps_negative_drawn_to_zero() {
-        // remaining > full (shouldn't happen but defensive) → already_drawn clamped to 0
-        assert_eq!(reconstruct_volume_at_reset(177.0, 200.0, 1000.0), 1000.0);
-    }
-
-    fn idle_without_storage(volume_now: f64) -> LiveDhwTick {
-        LiveDhwTick {
-            volume_now,
-            charge_status: ChargeStatus::Idle,
-            hwc_now: None,
-            t1_now: 45.0,
-            dhw_flow: 0.0,
-        }
-    }
-
     fn sample(time: chrono::DateTime<Utc>, volume: f64, t1: f64) -> MeterSample {
         MeterSample {
             time,
@@ -3607,70 +3166,154 @@ gap_dissolved = 2.0
         }
     }
 
-    // @lat: [[tests#DHW loop orchestration#Live crossover requires a newly tracked completion]]
-    #[test]
-    fn live_gap_discards_previous_charge_evidence_and_requires_new_full_charge() {
-        let mut s = tracked_crossover_state();
-        let mut cfg = test_cfg();
-        cfg.full_litres = 220.0;
-        s.full_litres = cfg.full_litres;
-        let start = Utc::now();
-        let meter = sample(start, 139840.0, 44.85);
-        let at = |seconds| start + chrono::TimeDelta::seconds(seconds);
-        let full = Some(StorageTemp(45.0));
-
-        assert!(apply_dhw_sample(
-            &mut s,
-            &cfg,
-            Some(meter),
-            start,
-            ChargeStatus::Unknown,
-            full
-        ));
-        assert!(matches!(s.quantity, Quantity::Unknown));
-        assert!(!s.crossover_achieved);
-        s.pending_write = false; // invalidation committed
-
-        let update = |s: &mut DhwState, seconds, phase, lower| {
-            let meter = MeterSample {
-                time: at(seconds),
-                ..meter
-            };
-            apply_dhw_sample(s, &cfg, Some(meter), at(seconds), phase, lower)
+    // @lat: [[tests#DHW loop orchestration#Household draw acceptance]]
+    #[tokio::test]
+    async fn small_draw_during_charge_and_bus_dropout_reaches_the_phone_once() {
+        let app = test_app_state(dead_test_pg());
+        let cfg = test_cfg();
+        let start = Utc::now() - chrono::TimeDelta::seconds(100);
+        let mut s = app.dhw_state.lock().await;
+        s.quantity = Quantity::Unknown;
+        s.full_litres = 220.;
+        let tick = |s: &mut DhwState, sec: i64, vol, flow, status, lower: Option<f64>| {
+            let time = start + chrono::TimeDelta::seconds(sec);
+            apply_dhw_sample(
+                s,
+                &cfg,
+                Some(MeterSample {
+                    flow: Some(flow),
+                    ..sample(time, vol, 46.)
+                }),
+                time,
+                status,
+                lower.map(StorageTemp),
+            )
         };
+        use ChargeStatus::*;
+        tick(&mut s, 0, 1000., 0., Idle, Some(42.));
+        tick(&mut s, 10, 1000., 0., Active, Some(42.));
+        tick(&mut s, 20, 1000., 0., Active, Some(46.));
+        assert!(s.quantity.litres().is_none());
+        tick(&mut s, 30, 1000., 360., Active, Some(46.));
+        assert!(tick(&mut s, 40, 1000., 360., Idle, Some(46.)));
+        assert_eq!(s.quantity.litres(), Some(218.)); // charge end doesn't erase draws
+        for sec in [50, 60, 70, 80] {
+            assert!(tick(&mut s, sec, 1000., 360., Unknown, None));
+        }
+        assert!(!tick(&mut s, 80, 1000., 360., Unknown, None)); // same source row
+        assert_eq!(dhw_write_row(&s).hwc_storage, None);
+        drop(s);
+        let Json(view) = api_hot_water(State(app.clone())).await;
+        assert_eq!(view["remaining_litres"], 214.);
+        assert_eq!(view["charge_state"], "unknown");
+        assert!(view["hwc_storage"].is_null());
+        let mut s = app.dhw_state.lock().await;
+        assert!(tick(&mut s, 90, 1010., 0., Idle, Some(43.5))); // meter catches up; draw ends
+        assert_eq!(dhw_write_row(&s).remaining_litres, 214.);
+        assert!(!tick(&mut s, 100, 1010., 0., Idle, Some(43.5))); // idle isn't a new checkpoint
+        drop(s);
+        let Json(view) = api_hot_water(State(app)).await;
+        assert_eq!(view["remaining_litres"], 214.);
+        assert!(view["last_known_estimate"].is_null());
+    }
 
-        // Already charging when input returns—even with a warm cylinder—does
-        // not mark crossover or make its end a 220 L reset.
-        assert!(!update(&mut s, 10, ChargeStatus::Active, full));
-        assert!(!update(&mut s, 20, ChargeStatus::Idle, full));
-        assert!(matches!(s.quantity, Quantity::Unknown));
-        // A new partial charge is also insufficient to recover an unknown amount.
-        assert!(!update(
-            &mut s,
-            30,
-            ChargeStatus::Active,
-            Some(StorageTemp(41.5))
-        ));
-        assert!(!update(&mut s, 40, ChargeStatus::Idle, full));
-        assert!(matches!(s.quantity, Quantity::Unknown));
+    #[test]
+    fn draw_in_a_known_partial_charge_survives_until_idle_completion() {
+        let cfg = test_cfg();
+        let mut s = test_state();
+        let at = Utc::now();
+        let m = |sec, flow| MeterSample {
+            flow: Some(flow),
+            ..sample(at + chrono::TimeDelta::seconds(sec), 1000., 46.)
+        };
+        s.set_point(m(0, 0.), 120.);
+        let tick = |s: &mut DhwState, sec, flow, status| {
+            apply_dhw_sample(
+                s,
+                &cfg,
+                Some(m(sec, flow)),
+                m(sec, flow).time,
+                status,
+                Some(StorageTemp(44.8)),
+            )
+        };
+        tick(&mut s, 0, 0., ChargeStatus::Idle);
+        tick(&mut s, 10, 0., ChargeStatus::Active);
+        assert!(tick(&mut s, 20, 360., ChargeStatus::Active));
+        assert_eq!(s.quantity.litres(), Some(119.)); // catches charging-only debit mutation
+        let window = [m(20, 360.), m(30, 360.), m(40, 0.)];
+        assert!(advance_intermediate_rows(&mut s, &cfg, &window));
+        tick(&mut s, 40, 0., ChargeStatus::Active);
+        tick(&mut s, 50, 0., ChargeStatus::Idle);
+        assert_eq!(s.quantity.litres(), Some(118.)); // a dissolved gap cannot erase the draw
+    }
 
-        assert!(!update(
-            &mut s,
-            50,
-            ChargeStatus::Active,
-            Some(StorageTemp(41.5))
-        ));
-        assert!(!update(&mut s, 60, ChargeStatus::Active, full));
-        assert!(s.crossover_achieved);
-        assert!(
-            matches!(s.quantity, Quantity::Unknown),
-            "crossover alone is not a reset"
-        );
-        assert!(update(&mut s, 70, ChargeStatus::Idle, full));
-        assert!(matches!(s.quantity, Quantity::Known));
-        assert_eq!(s.remaining, 220.0);
-        assert_eq!(s.volume_at_reset, 139840.0);
-        assert!(!update(&mut s, 80, ChargeStatus::Idle, full));
+    #[test]
+    fn missing_heat_never_refills_or_carries_a_point_across_a_long_gap() {
+        let mut s = test_state();
+        let cfg = test_cfg();
+        let start = Utc::now();
+        let m = sample(start, 1000., 45.);
+        s.set_point(m, 120.);
+        for i in 0..=22 {
+            let time = start + chrono::TimeDelta::seconds(i * 10);
+            let status = match i {
+                0 | 4 | 22 => ChargeStatus::Idle,
+                1 | 3 => ChargeStatus::Active,
+                _ => ChargeStatus::Unknown,
+            };
+            apply_dhw_sample(
+                &mut s,
+                &cfg,
+                Some(MeterSample { time, ..m }),
+                time,
+                status,
+                Some(StorageTemp(45.)),
+            );
+            if i <= 21 {
+                assert_eq!(s.quantity.litres(), Some(120.));
+            }
+        }
+        // Exactly three minutes since i=4 was allowed; now a longer unobserved interval.
+        for i in 23..=42 {
+            let time = start + chrono::TimeDelta::seconds(i * 10);
+            apply_dhw_sample(
+                &mut s,
+                &cfg,
+                Some(MeterSample { time, ..m }),
+                time,
+                ChargeStatus::Unknown,
+                None,
+            );
+        }
+        assert!(s.quantity.litres().is_none());
+    }
+
+    #[test]
+    // @lat: [[tests#DHW charge completion]]
+    fn partial_end_with_meter_step_and_cool_crossover_cannot_invent_a_refill() {
+        let cfg = test_cfg();
+        for (t1, lower, step) in [(46., 42., 20.), (35., 35., 0.)] {
+            let mut s = test_state();
+            let at = Utc::now();
+            s.set_point(sample(at, 1000., t1), 120.);
+            for (i, status, vol) in [
+                (0, ChargeStatus::Idle, 1000.),
+                (1, ChargeStatus::Active, 1000.),
+                (2, ChargeStatus::Idle, 1000. + step),
+            ] {
+                let time = at + chrono::TimeDelta::seconds(i * 10);
+                apply_dhw_sample(
+                    &mut s,
+                    &cfg,
+                    Some(sample(time, vol, t1)),
+                    time,
+                    status,
+                    Some(StorageTemp(lower)),
+                );
+            }
+            assert_eq!(s.quantity.litres(), Some(120. - step));
+        }
     }
 
     // @lat: [[tests#DHW loop orchestration#Meter and temperature discontinuities invalidate the estimate]]
@@ -3712,9 +3355,9 @@ gap_dissolved = 2.0
             (Some(self::sample(at(30), 510.0, 45.0)), at(30), full),
             (Some(self::sample(at(10), 0.0, 45.0)), at(10), full),
             (Some(self::sample(at(-1), 510.0, 45.0)), at(10), full),
-            (Some(fresh), at(10), None),
         ] {
             let mut s = test_state();
+            s.set_point(fresh, 100.);
             s.last_sample = Some(fresh);
             assert!(apply_dhw_sample(&mut s, &cfg, sample, now, idle, storage));
             assert!(matches!(s.quantity, Quantity::Unknown));
@@ -3770,480 +3413,6 @@ gap_dissolved = 2.0
             ChargeStatus::Unknown,
             None
         ));
-    }
-
-    const CHARGE_PUMP_IDLE: &[u8] = b"50.0;37.5;8.0;55.0;49.0;off";
-    const CHARGE_PUMP_ACTIVE: &[u8] = b"50.0;37.5;8.0;55.0;49.0;hwc";
-
-    async fn read_charge_tick(replies: Option<[&'static [u8]; 2]>) -> LiveDhwTick {
-        let fixture = if let Some([sfmode, status]) = replies {
-            let commands = Arc::new(StdMutex::new(Vec::new()));
-            let responses = Arc::new(std::collections::HashMap::from([
-                ("read -f -c 700 HwcSFMode".to_string(), sfmode),
-                ("read -f -c hmu Status01".to_string(), status),
-            ]));
-            let server = spawn_ebusd_test_server(responses, commands.clone()).await;
-            Some((server, commands))
-        } else {
-            None // both local connections refused
-        };
-
-        let charge_status = read_charge_status().await;
-        if let Some((server, commands)) = fixture {
-            server.await.expect("charge status fixture");
-            assert_eq!(
-                commands.lock().unwrap().as_slice(),
-                ["read -f -c 700 HwcSFMode", "read -f -c hmu Status01"]
-            );
-        }
-        LiveDhwTick {
-            charge_status,
-            volume_now: 1020.0,
-            t1_now: 47.0,
-            hwc_now: Some(StorageTemp(46.0)),
-            dhw_flow: 0.0,
-        }
-    }
-
-    fn tracked_crossover_state() -> DhwState {
-        let mut s = test_state();
-        s.charge_observation = ChargeObservation::Charging;
-        s.charge_state = DhwChargeState::ChargingUniform;
-        s.crossover_achieved = true;
-        s.volume_at_reset = 1000.0;
-        s.t1_at_charge_start = 50.0;
-        s
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Unknown charge status invalidates the estimate]]
-    #[tokio::test]
-    async fn charge_status_malformed_or_partial_reads_do_not_establish_idle() {
-        let _guard = dhw_http_test_lock().lock().await;
-        let cfg = test_cfg();
-        for replies in [
-            [b"ERR: no data" as &[u8], CHARGE_PUMP_IDLE],
-            [b"auto", b"50.0;37.5;8.0;55.0;49.0;unexpected"],
-            [b"auto", b"ERR: no data;off"],
-            [b"auto", b"50.0;bad;8.0;55.0;49.0;off"],
-            [b"auto", b"50.0;37.5;8.0;55.0;49.0;off;extra"],
-            [b"auto", b"ERR: no data;hwc"],
-            [b"auto", b"\xff"],
-            [b"\xff", CHARGE_PUMP_IDLE],
-            [b"", b""],
-        ] {
-            let state = test_app_state(dead_test_pg());
-            let tick = read_charge_tick(Some(replies)).await;
-            {
-                let mut s = state.dhw_state.lock().await;
-                *s = tracked_crossover_state();
-                assert!(
-                    apply_live_dhw_tick(&mut s, &cfg, tick),
-                    "unusable charge status must invalidate the point: {replies:?}"
-                );
-                assert_eq!(s.charge_observation, ChargeObservation::UntrackedCharge);
-                assert!(!s.crossover_achieved);
-                assert_eq!(s.volume_at_reset, 1000.0);
-            }
-            let Json(view) = api_hot_water(State(state)).await;
-            assert_eq!(view["charge_state"], "unknown", "{replies:?}");
-            assert_eq!(view["charge_status_unavailable"], true);
-            assert_eq!(view["multical_stale"], false);
-            assert_eq!(view["storage_unavailable"], false);
-            assert_eq!(view["hwc_storage"], 46.0);
-            for field in [
-                "remaining_litres",
-                "effective_t1",
-                "t1",
-                "crossover_achieved",
-            ] {
-                assert_eq!(view.get(field), Some(&serde_json::Value::Null), "{field}");
-            }
-        }
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Either valid positive status establishes charging]]
-    #[tokio::test]
-    async fn charge_status_either_valid_positive_updates_charge_tracking() {
-        let _guard = dhw_http_test_lock().lock().await;
-        let cfg = test_cfg();
-        for replies in [
-            [b"load" as &[u8], b"ERR: no data"],
-            [b"load", b"\xff"],
-            [b"ERR: no data", CHARGE_PUMP_ACTIVE],
-            [b"\xff", b"50.0;37.5;-;-;-;hwc"],
-        ] {
-            let mut s = test_state();
-            let tick = read_charge_tick(Some(replies)).await;
-            s.volume_at_reset = tick.volume_now;
-            assert!(!apply_live_dhw_tick(&mut s, &cfg, tick));
-            assert_eq!(s.charge_observation, ChargeObservation::Charging);
-            assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
-            assert_eq!(s.t1_at_charge_start, tick.t1_now);
-        }
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Charge start captures T1 baseline and resets crossover tracking]]
-    #[test]
-    fn live_tick_charge_start_captures_t1_baseline_and_resets_crossover_tracking() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.charge_observation = ChargeObservation::Idle;
-        s.crossover_achieved = true;
-        s.charge_state = DhwChargeState::Standby;
-        s.t1_at_charge_start = 0.0;
-        s.volume_at_reset = 1000.0;
-
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Active,
-                volume_now: 1000.0,
-                t1_now: 46.5,
-                hwc_now: Some(StorageTemp(42.0)),
-                dhw_flow: 0.0,
-            },
-        );
-
-        assert!(!should_write);
-        assert_eq!(s.t1_at_charge_start, 46.5);
-        assert!(!s.crossover_achieved);
-        assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
-        assert_eq!(s.charge_observation, ChargeObservation::Charging);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Crossover at the charge start threshold promotes uniform charging]]
-    #[test]
-    fn live_tick_crossover_at_charge_start_threshold_promotes_uniform_charging() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.charge_observation = ChargeObservation::Charging;
-        s.crossover_achieved = false;
-        s.charge_state = DhwChargeState::ChargingBelow;
-        s.t1_at_charge_start = 45.0;
-        s.volume_at_reset = 1000.0;
-
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Active,
-                volume_now: 1000.0,
-                t1_now: 47.0,
-                hwc_now: Some(StorageTemp(45.0)),
-                dhw_flow: 0.0,
-            },
-        );
-
-        assert!(!should_write);
-        assert!(s.crossover_achieved);
-        assert_eq!(s.charge_state, DhwChargeState::ChargingUniform);
-        assert_eq!(s.charge_observation, ChargeObservation::Charging);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Achieved crossover stays uniform for the rest of the charge]]
-    #[test]
-    fn live_tick_achieved_crossover_stays_uniform_for_the_rest_of_the_charge() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.charge_observation = ChargeObservation::Charging;
-        s.crossover_achieved = true;
-        s.charge_state = DhwChargeState::ChargingUniform;
-        s.t1_at_charge_start = 45.0;
-        s.volume_at_reset = 1000.0;
-
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Active,
-                volume_now: 1000.0,
-                t1_now: 46.0,
-                hwc_now: Some(StorageTemp(43.0)),
-                dhw_flow: 0.0,
-            },
-        );
-
-        assert!(!should_write);
-        assert!(s.crossover_achieved);
-        assert_eq!(s.charge_state, DhwChargeState::ChargingUniform);
-        assert_eq!(s.charge_observation, ChargeObservation::Charging);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Steady charging without draw or completion does not request persistence]]
-    #[test]
-    fn live_tick_steady_charging_without_draw_or_completion_does_not_request_persistence() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.charge_observation = ChargeObservation::Charging;
-        s.crossover_achieved = false;
-        s.charge_state = DhwChargeState::ChargingBelow;
-        s.t1_at_charge_start = 45.0;
-        s.volume_at_reset = 1000.0;
-        s.remaining = 150.0;
-
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Active,
-                volume_now: 1000.0,
-                t1_now: 46.5,
-                hwc_now: Some(StorageTemp(44.0)),
-                dhw_flow: 0.0,
-            },
-        );
-
-        assert!(!should_write);
-        assert_eq!(s.charge_observation, ChargeObservation::Charging);
-        assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
-        assert_eq!(s.remaining, 150.0);
-        assert_eq!(s.volume_at_reset, 1000.0);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Charge end resets volume and requests a write]]
-    #[test]
-    fn live_tick_charge_end_resets_volume_and_requests_a_write() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.charge_observation = ChargeObservation::Charging;
-        s.crossover_achieved = true;
-        s.hwc_crash_detected = true;
-        s.volume_at_reset = 900.0;
-        s.charge_state = DhwChargeState::ChargingUniform;
-
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Idle,
-                volume_now: 1040.0,
-                t1_now: 51.0,
-                hwc_now: Some(StorageTemp(49.0)),
-                dhw_flow: 0.0,
-            },
-        );
-
-        assert!(should_write);
-        assert_eq!(s.remaining, s.full_litres);
-        assert_eq!(s.volume_at_reset, 1040.0);
-        assert!(!s.hwc_crash_detected);
-        assert_eq!(s.charge_state, DhwChargeState::Full);
-        assert_eq!(s.charge_observation, ChargeObservation::Idle);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Draw start snapshots temperatures and clears prior crash state]]
-    #[test]
-    fn live_tick_draw_start_snapshots_temperatures_and_clears_prior_crash_state() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.drawing = false;
-        s.hwc_crash_detected = true;
-
-        let volume_at_reset = s.volume_at_reset;
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Idle,
-                volume_now: volume_at_reset,
-                t1_now: 48.5,
-                hwc_now: Some(StorageTemp(44.5)),
-                dhw_flow: cfg.draw_flow_min + 1.0,
-            },
-        );
-
-        assert!(!should_write);
-        assert!(s.drawing);
-        assert_eq!(s.t1_pre_draw, 48.5);
-        assert_eq!(s.hwc_pre_draw, 44.5);
-        assert!(!s.hwc_crash_detected);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Draw flow at the exact threshold does not start a draw]]
-    #[test]
-    fn live_tick_draw_flow_at_exact_threshold_does_not_start_a_draw() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.drawing = false;
-        s.hwc_crash_detected = true;
-        s.charge_end_time = Some(Instant::now() - Duration::from_secs(3600));
-        s.t1_at_charge_end = 50.0;
-        s.effective_t1 = 50.0;
-
-        let original_remaining = s.remaining;
-        let original_t1_pre_draw = s.t1_pre_draw;
-        let original_hwc_pre_draw = s.hwc_pre_draw;
-        let volume_at_reset = s.volume_at_reset;
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Idle,
-                volume_now: volume_at_reset,
-                t1_now: 48.5,
-                hwc_now: Some(StorageTemp(44.5)),
-                dhw_flow: cfg.draw_flow_min,
-            },
-        );
-
-        assert!(!should_write);
-        assert!(!s.drawing);
-        assert!(s.hwc_crash_detected);
-        assert_eq!(s.remaining, original_remaining);
-        assert_eq!(s.t1_pre_draw, original_t1_pre_draw);
-        assert_eq!(s.hwc_pre_draw, original_hwc_pre_draw);
-        assert!(
-            s.effective_t1 < 50.0,
-            "standby decay should still run when not drawing"
-        );
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Draw start with volume advance requests a write]]
-    #[test]
-    fn live_tick_draw_start_with_volume_advance_requests_a_write() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.drawing = false;
-        s.volume_at_reset = 1000.0;
-        s.remaining = 177.0;
-
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Idle,
-                volume_now: 1012.0,
-                t1_now: 48.5,
-                hwc_now: Some(StorageTemp(44.5)),
-                dhw_flow: cfg.draw_flow_min + 5.0,
-            },
-        );
-
-        assert!(should_write);
-        assert!(s.drawing);
-        assert_eq!(s.t1_pre_draw, 48.5);
-        assert_eq!(s.hwc_pre_draw, 44.5);
-        assert!(s.remaining < 177.0);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Active draw skips standby decay]]
-    #[test]
-    fn live_tick_active_draw_skips_standby_decay() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.drawing = true;
-        s.charge_end_time = Some(Instant::now() - Duration::from_secs(3 * 3600));
-        s.t1_at_charge_end = 50.0;
-        s.effective_t1 = 50.0;
-        s.volume_at_reset = 1000.0;
-        s.remaining = 150.0;
-
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Idle,
-                volume_now: 1005.0,
-                t1_now: 49.0,
-                hwc_now: Some(StorageTemp(46.0)),
-                dhw_flow: cfg.draw_flow_min + 10.0,
-            },
-        );
-
-        assert!(should_write);
-        assert!(s.drawing);
-        assert_eq!(s.effective_t1, 50.0);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Draw writes stop at a flat register]]
-    #[test]
-    fn draw_write_stops_after_end_and_resumes_on_next_meter_step() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = s.full_litres;
-        s.volume_at_reset = 1000.0;
-        s.last_volume = 1000.0;
-        let idle = LiveDhwTick {
-            hwc_now: Some(StorageTemp(45.0)),
-            ..idle_without_storage(1000.0)
-        };
-        assert!(!apply_live_dhw_tick(&mut s, &cfg, idle));
-        let draw = LiveDhwTick {
-            volume_now: 1020.0,
-            dhw_flow: cfg.draw_flow_min + 5.0,
-            ..idle
-        };
-        assert!(apply_live_dhw_tick(&mut s, &cfg, draw));
-        assert_eq!(s.remaining, 157.0);
-        let end = LiveDhwTick {
-            dhw_flow: 0.0,
-            ..draw
-        };
-        assert!(apply_live_dhw_tick(&mut s, &cfg, end), "record draw end");
-        for _ in 0..3 {
-            assert!(!apply_live_dhw_tick(&mut s, &cfg, end), "no idle rewrite");
-        }
-        assert!(apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                volume_now: 1030.0,
-                ..end
-            }
-        ));
-        assert_eq!(s.remaining, 147.0);
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Draw writes stop at a flat register]]
-    #[test]
-    fn draw_write_skips_flat_meter_but_persists_new_thermal_cap() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.remaining = s.full_litres;
-        s.volume_at_reset = 1000.0;
-        let draw = LiveDhwTick {
-            volume_now: 1010.0,
-            dhw_flow: cfg.draw_flow_min + 5.0,
-            hwc_now: Some(StorageTemp(45.0)),
-            ..idle_without_storage(1010.0)
-        };
-        assert!(apply_live_dhw_tick(&mut s, &cfg, draw));
-        let cooler = LiveDhwTick {
-            t1_now: draw.t1_now - 1.0,
-            ..draw
-        };
-        assert!(
-            apply_live_dhw_tick(&mut s, &cfg, cooler),
-            "persist draw cap before next meter step"
-        );
-        assert_eq!(s.remaining, 20.0);
-        assert!(!apply_live_dhw_tick(&mut s, &cfg, cooler), "unchanged cap");
-    }
-
-    // @lat: [[tests#DHW loop orchestration#Draw end clears drawing and requests a write]]
-    #[test]
-    fn live_tick_draw_end_clears_drawing_and_requests_a_write() {
-        let cfg = test_cfg();
-        let mut s = test_state();
-        s.drawing = true;
-        s.volume_at_reset = 1000.0;
-        s.remaining = 150.0;
-
-        let should_write = apply_live_dhw_tick(
-            &mut s,
-            &cfg,
-            LiveDhwTick {
-                charge_status: ChargeStatus::Idle,
-                volume_now: 1000.0,
-                t1_now: 49.0,
-                hwc_now: Some(StorageTemp(47.0)),
-                dhw_flow: 0.0,
-            },
-        );
-
-        assert!(should_write);
-        assert!(!s.drawing);
     }
 
     // @lat: [[tests#Heating proxy#Heating proxy passes success JSON through unchanged]]
@@ -4620,7 +3789,7 @@ gap_dissolved = 2.0
         let state = test_app_state(dead_test_pg());
         {
             let mut dhw = state.dhw_state.lock().await;
-            dhw.remaining = 91.5;
+            dhw.test_litres(91.5);
             dhw.full_litres = 177.0;
             dhw.effective_t1 = 47.25;
             dhw.current_t1 = 48.0;
@@ -4651,7 +3820,7 @@ gap_dissolved = 2.0
         let state = test_app_state(dead_test_pg());
         {
             let mut dhw = state.dhw_state.lock().await;
-            dhw.remaining = 91.5;
+            dhw.test_litres(91.5);
             dhw.effective_t1 = 47.25;
             dhw.current_t1 = 48.0;
             dhw.current_hwc = 25.5;
@@ -4681,7 +3850,7 @@ gap_dissolved = 2.0
         {
             let mut s = state.dhw_state.lock().await;
             s.last_sample = Some(sample(now, 1000., 46.));
-            s.remaining = 210.;
+            s.test_litres(210.);
             remember_phone_estimate(&mut s, now);
             break_dhw_continuity(&mut s);
             s.charge_status_unavailable = true;
@@ -5719,16 +4888,8 @@ gap_dissolved = 2.0
                 t1 in 30.0..60.0_f64,
                 hwc in 20.0..60.0_f64,
             ) {
-                let mut s = test_state();
-                s.full_litres = cfg.full_litres;
-                s.remaining = prior_remaining.min(cfg.full_litres);
-
-                apply_no_crossover_charge(&mut s, &cfg, t1, hwc);
-
-                prop_assert!(s.remaining >= 0.0,
-                    "remaining {} < 0", s.remaining);
-                prop_assert!(s.remaining <= cfg.full_litres,
-                    "remaining {} > full {}", s.remaining, cfg.full_litres);
+                let after = partial_charge_litres(prior_remaining.min(cfg.full_litres),cfg.full_litres,t1-hwc,&cfg);
+                prop_assert!((0.0..=cfg.full_litres).contains(&after));
             }
 
             /// Monotonicity: increasing gap should never increase remaining
@@ -5747,21 +4908,9 @@ gap_dissolved = 2.0
                     return Ok(());  // skip degenerate cases
                 }
 
-                let mut s1 = test_state();
-                s1.full_litres = cfg.full_litres;
-                s1.remaining = prior_remaining.min(cfg.full_litres);
-
-                let mut s2 = test_state();
-                s2.full_litres = cfg.full_litres;
-                s2.remaining = prior_remaining.min(cfg.full_litres);
-
-                apply_no_crossover_charge(&mut s1, &cfg, t1_base, hwc_hi); // small gap
-                apply_no_crossover_charge(&mut s2, &cfg, t1_base, hwc_lo); // large gap
-
-                prop_assert!(s1.remaining >= s2.remaining,
-                    "small gap remaining {} < large gap remaining {} (gaps: {}, {})",
-                    s1.remaining, s2.remaining,
-                    t1_base - hwc_hi, t1_base - hwc_lo);
+                let prior=prior_remaining.min(cfg.full_litres);
+                prop_assert!(partial_charge_litres(prior,cfg.full_litres,t1_base-hwc_hi,&cfg)
+                    >= partial_charge_litres(prior,cfg.full_litres,t1_base-hwc_lo,&cfg));
             }
 
             /// Autoload result is always >= current (capacity can only increase)
@@ -5778,42 +4927,6 @@ gap_dissolved = 2.0
                     prop_assert!(result >= current,
                         "autoload {} < current {}", result, current);
                 }
-            }
-
-            /// Volume-at-reset increases monotonically with volume_now
-            // @lat: [[tests#DHW startup#Volume at reset increases with register reading]]
-            #[test]
-            fn volume_at_reset_monotonic_in_volume(
-                full in 100.0..300.0_f64,
-                remaining in 0.0..300.0_f64,
-                vol_a in 0.0..10000.0_f64,
-                delta in 0.0..1000.0_f64,
-            ) {
-                let remaining = remaining.min(full);
-                let vol_b = vol_a + delta;
-                let reset_a = reconstruct_volume_at_reset(full, remaining, vol_a);
-                let reset_b = reconstruct_volume_at_reset(full, remaining, vol_b);
-                prop_assert!(reset_b >= reset_a,
-                    "reset_b {} < reset_a {} for volumes {}, {}",
-                    reset_b, reset_a, vol_a, vol_b);
-            }
-
-            /// Volume-at-reset increases monotonically with remaining (less drawn = higher reset)
-            // @lat: [[tests#DHW startup#Volume at reset increases with remaining litres]]
-            #[test]
-            fn volume_at_reset_monotonic_in_remaining(
-                full in 100.0..300.0_f64,
-                rem_a in 0.0..300.0_f64,
-                delta in 0.0..100.0_f64,
-                volume in 0.0..10000.0_f64,
-            ) {
-                let rem_a = rem_a.min(full);
-                let rem_b = (rem_a + delta).min(full);
-                let reset_a = reconstruct_volume_at_reset(full, rem_a, volume);
-                let reset_b = reconstruct_volume_at_reset(full, rem_b, volume);
-                prop_assert!(reset_b >= reset_a,
-                    "reset_b {} < reset_a {} for remaining {}, {}",
-                    reset_b, reset_a, rem_a, rem_b);
             }
 
             /// Standby decay: effective_t1 never increases with time
@@ -5836,44 +4949,13 @@ gap_dissolved = 2.0
                     "effective_t1 {} > t1_at_charge_end {}", s.effective_t1, t1_end);
             }
 
-            /// Draw tracking never increases remaining litres
-            // @lat: [[tests#DHW draw tracking#Remaining never increases during a draw]]
             #[test]
-            fn draw_tracking_remaining_never_increases(
-                cfg in arb_cfg(),
-                full in 100.0..300.0_f64,
-                remaining in 0.0..300.0_f64,
-                volume_at_reset in 0.0..10000.0_f64,
-                volume_advance in 0.1..200.0_f64,
-                t1_pre in 35.0..60.0_f64,
-                t1_drop in -5.0..5.0_f64,
-                hwc_pre in 30.0..55.0_f64,
-                hwc_drop in -5.0..10.0_f64,
-                drawing in proptest::bool::ANY,
-                hwc_crash_detected in proptest::bool::ANY,
-            ) {
-                let mut cfg = cfg;
-                cfg.full_litres = full;
-                let remaining = remaining.min(full);
-
-                let mut s = test_state();
-                s.full_litres = full;
-                s.remaining = remaining;
-                s.volume_at_reset = volume_at_reset;
-                s.drawing = drawing;
-                s.t1_pre_draw = t1_pre;
-                s.hwc_pre_draw = hwc_pre;
-                s.hwc_crash_detected = hwc_crash_detected;
-
-                let volume_now = volume_at_reset + volume_advance; // always > volume_at_reset
-                let t1_now = (t1_pre - t1_drop).max(0.0);
-                let hwc_now = (hwc_pre - hwc_drop).max(0.0);
-
-                apply_draw_tracking(&mut s, &cfg, volume_now, t1_now, hwc_now);
-
-                prop_assert!(s.remaining <= remaining,
-                    "remaining increased: before={remaining} after={} (volume_advance={volume_advance:.1}, t1_drop={t1_drop:.2}, hwc_drop={hwc_drop:.2}, drawing={drawing})",
-                    s.remaining);
+            fn measured_draw_cannot_raise_a_balance(prior in 0.0..220.0, flow in 0.0..1500.0, step in 0.0..20.0) {
+                let m=sample(Utc::now(), 1000.,46.);
+                let mut b=Balance::new(m,prior).unwrap();
+                let next=MeterSample{time:m.time+chrono::TimeDelta::seconds(10),volume:Some(1000.+step),flow:Some(flow),..m};
+                prop_assert!(b.advance(next,Some(45.),&test_cfg()));
+                prop_assert!((0.0..=prior).contains(&b.litres()));
             }
         }
     }
@@ -6144,8 +5226,8 @@ gap_dissolved = 2.0
             assert_eq!(should_write, seconds == 40);
             persist_dhw_tick(&mut s, should_write, &pg).await;
         }
-        assert!(matches!(s.quantity, Quantity::Known));
-        assert_eq!(s.remaining, 220.0);
+        assert!(matches!(s.quantity, Quantity::Known(_)));
+        assert_eq!(s.quantity.litres(), Some(220.0));
         let row = pg
             .query_one(
                 "SELECT remaining_litres FROM dhw WHERE charge_state = 'full'",
@@ -6230,7 +5312,7 @@ gap_dissolved = 2.0
         let tx = pg.transaction().await.expect("start transaction");
 
         let mut s = test_state();
-        s.remaining = 111.111; // distinctive value to find our row inside this transaction
+        s.test_litres(111.111); // distinctive value to find our row inside this transaction
         write_dhw_to_pg(&tx, &s).await;
 
         // Find our specific row by its distinctive remaining value
@@ -6262,7 +5344,7 @@ gap_dissolved = 2.0
         let tx = pg.transaction().await.expect("start transaction");
 
         let mut s = test_state();
-        s.remaining = 122.222; // distinctive value to find our row inside this transaction
+        s.test_litres(122.222); // distinctive value to find our row inside this transaction
         write_dhw_to_pg(&tx, &s).await;
 
         // Find our specific row by its distinctive remaining value
@@ -6289,7 +5371,7 @@ gap_dissolved = 2.0
         let bottom_zone_hot: bool = row.get(8);
 
         assert!((remaining - 122.222).abs() < f64::EPSILON);
-        assert_eq!(model_version, 2);
+        assert_eq!(model_version, 4);
         assert!((t1 - s.current_t1).abs() < f64::EPSILON);
         assert!((hwc_storage - s.current_hwc).abs() < f64::EPSILON);
         assert!((effective_t1 - s.effective_t1).abs() < f64::EPSILON);
@@ -6309,11 +5391,11 @@ gap_dissolved = 2.0
 
         // Use distinctive values that no other test uses
         let mut s1 = test_state();
-        s1.remaining = 133.331;
+        s1.test_litres(133.331);
         write_dhw_to_pg(&tx, &s1).await;
 
         let mut s2 = test_state();
-        s2.remaining = 133.332;
+        s2.test_litres(133.332);
         write_dhw_to_pg(&tx, &s2).await;
 
         // Find both rows by their distinctive values
@@ -6383,7 +5465,7 @@ gap_dissolved = 2.0
 
         // Write and read back — round-trip verification
         let mut s = test_state();
-        s.remaining = 123.456;
+        s.test_litres(123.456);
         write_dhw_to_pg(&tx, &s).await;
 
         let (readback, ts) = query_pg_f64(

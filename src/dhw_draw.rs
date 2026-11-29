@@ -27,6 +27,7 @@ pub(super) struct Balance {
     sample: MeterSample,
     litres: f64,
     difference: f64,
+    flow_since_pulse: bool,
     last_lower: Option<f64>,
     draw: Option<DrawStart>,
 }
@@ -38,6 +39,7 @@ impl Balance {
             sample,
             litres,
             difference: 0.0,
+            flow_since_pulse: false,
             last_lower: None,
             draw: None,
         })
@@ -49,6 +51,11 @@ impl Balance {
 
     pub(super) fn litres(&self) -> f64 {
         self.litres
+    }
+
+    // A witnessed partial recharge changes useful heat, not the meter's step phase.
+    pub(super) fn credit_charge(&mut self, litres: f64) {
+        self.litres = self.litres.max(litres);
     }
 
     pub(super) fn cap(&mut self, limit: f64) {
@@ -86,7 +93,19 @@ impl Balance {
         let elapsed = (sample.time - self.sample.time).to_std().unwrap();
         let integrated = flow * (elapsed.as_secs_f64() / 3600.0);
         let behind = (volume - last_volume) - self.difference;
-        let debit = integrated.clamp((behind - STEP_L).max(0.0), (behind + STEP_L).max(0.0));
+        let pulse = volume - last_volume;
+        self.flow_since_pulse |= flow > 0.;
+        // With no sampled flow at all since the last pulse, the register is our
+        // only measurement. Otherwise it reconciles, not replaces, observed flow.
+        let measured = if pulse > 0. && !self.flow_since_pulse {
+            pulse
+        } else {
+            integrated
+        };
+        if pulse > 0. {
+            self.flow_since_pulse = false;
+        }
+        let debit = measured.clamp((behind - STEP_L).max(0.0), (behind + STEP_L).max(0.0));
         self.difference = (debit - behind).clamp(-STEP_L, STEP_L);
         self.litres = (self.litres - debit).max(0.0);
 
@@ -143,6 +162,7 @@ mod tests {
     }
 
     #[test]
+    // @lat: [[tests#DHW draw tracking]]
     fn six_litre_draw_and_delayed_pulse_are_one_draw() {
         let cfg = cfg();
         let mut b = Balance::new(row(0, 2000., 0., 45.), 100.).unwrap();
@@ -180,7 +200,7 @@ mod tests {
         for i in 1..=4 {
             let advance = 10. * i as f64;
             assert!(b.advance(row(i * 10_000, 2000. + advance, 0., 45.), None, &cfg));
-            assert_eq!(100. - b.litres(), advance - STEP_L);
+            assert_eq!(100. - b.litres(), advance);
         }
     }
 
