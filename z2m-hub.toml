@@ -24,7 +24,7 @@ full_litres_max = 220.0
 
 [database]
 # PostgreSQL connection (TimescaleDB on pi5data)
-host = "10.0.1.230"
+host = "pi5data.chidley.home"
 port = 5432
 dbname = "energy"
 user = "energy"

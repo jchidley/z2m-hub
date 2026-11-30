@@ -10,14 +10,16 @@ z2m-hub is defined by a small set of LAN protocols: HTTP for the dashboard, WebS
 
 The embedded dashboard and any LAN clients use the axum routes registered by the server.
 
-On the phone, the hot-water reading and manual Boost button come first, followed by the light switches, room comfort form, and space-heating controls. Boost status stays on the button; the hot-water card also shows top (outlet) and bottom (lower cylinder probe) temperatures, with circuit flow and return only when the pump reports DHW mode.
+On the phone, the hot-water reading and manual Boost button come first, followed by the light switches, room comfort form, and space-heating controls. Boost status stays on the button; the hot-water card also shows top (outlet) and bottom (lower cylinder probe) temperatures, with a separate DHW circuit line for flow and return only when the pump reports DHW mode. Each tank probe updates independently of the other probe and the circuit. Timing on this card is shown as a relative age, not a calendar timestamp.
 
 Key endpoints are:
 
 - `GET /` for the embedded mobile dashboard
 - `GET /api/hot-water` for the current DHW estimate
 - `POST /api/dhw/boost` for a one-shot DHW charge request
-- `GET /api/dhw/status` for a live ebusd and sensor snapshot
+- `GET /api/dhw/tank/top` and `GET /api/dhw/tank/bottom` for independently dated tank-probe readings
+- `GET /api/dhw/circuit` for Boost and DHW circuit status
+- `GET /api/dhw/status` for the existing combined live ebusd and sensor snapshot
 - `GET /api/lights` plus `POST /api/lights/{name}/{on|off|toggle}` for light state and commands
 - `GET/POST /api/heating/...` for proxy calls to heating-mvp
 
@@ -25,9 +27,13 @@ A successful light command returns the intended state, not a delivery receipt. W
 
 `GET /api/hot-water` returns a numeric `remaining_litres` (including a genuine zero) only for a known balance with a fresh usable meter. A brief loss of charge/storage telemetry blocks heat credit, not measured draw debits. A measured restart range has NULL `remaining_litres` and a display-only `remaining_litres_range: {min, max}`; without a supported range both are null. In both cases `charge_state` is `"unknown"` and `effective_t1`, `t1` and `crossover_achieved` are null. `multical_stale`, `storage_unavailable` and `charge_status_unavailable` independently describe the inputs; `hwc_storage` and the last observed Multical timestamp remain available when measured. The phone preserves a range rather than inventing a point.
 
-The phone shows the latest quantity and the age of its source reading, e.g. **210 L · updated 2 min ago**. Current, range and display-only `last_known_estimate` readings use their meter sample time, not the HTTP poll time or `hot_reference_at`. The phone keeps the last displayed reading across a failed poll or reload and continues to age it. With neither a current nor recent in-memory estimate, the API can supply a display-only `last_recorded_estimate` from the latest numeric model checkpoint, dated by its original database write time (not a meter timestamp). Without any reading it shows **No estimate yet**. This display history never enters the estimator, ledger or boost controls.
+The phone gives the latest good point or range the most prominent type. Top and bottom sit together below it, followed by the estimate’s relative age (e.g. **1 min ago**, **1 hour ago**, **1 day ago**). A probe’s own age appears only once its reading is at least two minutes old; the estimate age is not a shared sample timestamp. Last observed heat and verified full share a compact history row. Missed, invalid, delayed or failed updates do not erase the amount or refresh its timestamp. The browser retains the newest dated estimate across reloads; **No estimate yet** applies only when there is no reading. Display-only `last_known_estimate` is a `litres` point or a `range: {min, max}` with the original `sample_at`; `last_recorded_estimate` is the persisted point with its original write time when no in-process reading exists. None of this display history enters the estimator, ledger or boost controls.
 
-The separate `GET /api/dhw/status` endpoint returns null for unavailable `t1_hot` or `cylinder_temp` and uses `charging` for the Boost button: it is true for either a `load` request or a pump report of `hwc`. Only the latter sets `dhw_circuit_active` and makes circuit temperatures eligible for display. A request alone is not heat delivery.
+`last_dhw_heating_at` is the last observed DHW compressor-active sample (look back up to seven days when loading history), not proof of when a run finished or whether it was full. `last_verified_full_at` is set by verified live completion or independent verification of an archived charge, even if the subsequent telemetry cannot support a current quantity. It may be unavailable after restart when no charge can be verified. Both are RFC 3339 times or null. The top and bottom temperatures remain separate from the volume estimate.
+
+The tank endpoints return `{celsius, sample_at}` or null when no usable sample is found in the last hour. Top uses Multical outlet T1; bottom uses recorded eBUS `HwcStorageTemp`. These endpoints do not send eBUS commands. The phone polls each separately every ten seconds and keeps each probe’s last good reading and original timestamp if a request fails or has no newer reading.
+
+The dashboard polls `GET /api/dhw/circuit` separately. Its `charging` flag drives Boost and is true for either a `load` request or a pump report of `hwc`. Only the latter sets `dhw_circuit_active` and makes circuit temperatures eligible for display. A request alone is not heat delivery. The existing `GET /api/dhw/status` response still also includes target and tank readings; its unavailable `t1_hot` or `cylinder_temp` are null.
 
 ## Zigbee2MQTT WebSocket protocol
 
@@ -49,11 +55,11 @@ For charge tracking the pump state is decisive; a load request alone is not deli
 
 ## PostgreSQL read and write contract
 
-TimescaleDB on `10.0.1.230:5432` is both the source of DHW telemetry and the persistence layer for the estimate.
+TimescaleDB is both the source of DHW telemetry and the persistence layer for the estimate. See [Config ownership](infrastructure.md#config-ownership) for the connection defaults and overrides.
 
-For tracking, the hub reads an ordered 50-second window of `multical` rows. Register, outlet temperature and flow come from the same row. The newest row must pass freshness and validity checks; an older valid row does not replace it. A missing or malformed register is not zero. T1 uses the same plausible-water checks as the separate live status reader, which still uses the one-hour newest-row query. The generic numeric query helper retains its zero/empty fallback for its callers; the recovery path does not use that helper to decode saved litres.
+For tracking, the hub reads an ordered 75-second window of `multical` rows. Register, outlet temperature and flow come from the same row. The newest row must pass freshness and validity checks; an older valid row does not replace it. A missing or malformed register is not zero. T1 uses the same plausible-water checks as the separate live status reader, which still uses the one-hour newest-row query. The generic numeric query helper retains its zero/empty fallback for its callers; the recovery path does not use that helper to decode saved litres.
 
-Restart reads the latest `dhw` checkpoint and bounded history from `multical`, `ebusd_poll_text` and `ebusd_poll`. See [[dhw#Restart recovery]] for freshness and eligibility. Numeric `dhw` inserts retain the existing eight payload columns. The same hypertable receives a NULL `remaining_litres` and `charge_state = 'unknown'` on loss of trust. Latest-row consumers must read before testing for NULL; when the timestamps tie, a NULL marker wins. This is a data contract, not an active charge trigger. Vaillant owns DHW; the trial controller changes only space-heating inputs. A range is not a numeric row.
+Restart reads the latest `dhw` checkpoint and bounded history from `multical`, `ebusd_poll_text` and `ebusd_poll`. See [Restart recovery](dhw.md#restart-recovery) for freshness and eligibility. Numeric `dhw` inserts retain the existing eight payload columns. The same hypertable receives a NULL `remaining_litres` and `charge_state = 'unknown'` on loss of trust. Latest-row consumers must read before testing for NULL; when the timestamps tie, a NULL marker wins. This is a data contract, not an active charge trigger. Vaillant owns DHW; the trial controller changes only space-heating inputs. A range is not a numeric row.
 
 Writes use plain INSERT with an explicit server timestamp and are event-driven (charge end, draw volume advance, a draw cap that reduces litres, draw end, or point invalidation). An unchanged idle sample does not by itself trigger a write. Startup, recovery or a pending retry can still write on an idle poll. The runtime connects on demand and retries ordinary DB failures. The producer uses the existing nullable schema. Any consumer using this table for decisions must honour NULL invalidations; the phone’s dated display fallback is not a current quantity.
 
@@ -71,7 +77,7 @@ Heating mode changes are delegated to a separate service rather than implemented
 
 The start confirmation is in the phone UI, not a server-side interlock. The hub does not retry against an old mode or kill route. HTTP success alone does not verify settings or heat delivery.
 
-**Known hand-back defect:** the phone can display “Hand-back verified” for a successful response containing only `{"ok":true}`. That reply has no settings readbacks. Treat it as unconfirmed, not a reason to resend the command or score the period. The requirement remains [[tests#Heating proxy#Unconfirmed actions report failure]].
+**Known hand-back defect:** the phone can display “Hand-back verified” for a successful response containing only `{"ok":true}`. That reply has no settings readbacks. Treat it as unconfirmed, not a reason to resend the command or score the period. The requirement remains [Unconfirmed actions report failure](tests.md#unconfirmed-actions-report-failure).
 
 Room comfort is a separate observation: `POST /api/heating/feedback` relays to `/trial/feedback`. On first load the form defaults to Leather, OK and now, with no person selected and no automatic submission. The controller records receipt time separately from when the room felt that way. After a successful report the same open page retains the previous person; check the name before submitting another report.
 

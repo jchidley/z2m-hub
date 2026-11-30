@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const embedded = readFileSync(new URL('../src/main.rs', import.meta.url), 'utf8');
+const dashboard = embedded.split("const waterKey = ")[1].split('function buildLights()')[0];
+const clock = Date.parse('2026-11-30T08:00:00Z');
+const nodes = new Map(['estimate-status', 'litres', 'hw-at', 'last-heating', 'last-full']
+  .map(id => [id, { textContent: id === 'estimate-status' ? 'No estimate yet' : '', hidden: false, hasAttribute: () => false }]));
+let cached;
+let now = clock;
+const fixture = {
+  ok: true,
+  remaining_litres: null,
+  full_litres: 220,
+  timestamp: '2026-11-30T08:00:00Z',
+  last_recorded_estimate: { litres: 219.6, recorded_at: '2026-11-30T00:28:00Z' },
+  last_dhw_heating_at: '2026-11-29T23:42:06Z',
+  last_verified_full_at: '2026-11-29T23:38:55Z',
+};
+let fetch = async () => ({ ok: true, json: async () => fixture });
+class Clock extends Date { static now() { return now; } }
+function loadDashboard() {
+  return vm.createContext({
+    Date: Clock,
+    document: { getElementById: id => nodes.get(id) },
+    localStorage: { getItem: () => cached, setItem: (_, value) => { cached = value; } },
+    fetch: (...args) => fetch(...args),
+  });
+}
+function page() {
+  const context = loadDashboard();
+  vm.runInContext('const waterKey = ' + dashboard, context);
+  return expression => vm.runInContext(expression, context);
+}
+const text = id => nodes.get(id).textContent;
+let evaluate = page();
+assert.equal(text('estimate-status'), 'No estimate yet');
+assert.equal(nodes.get('estimate-status').hidden, false);
+assert.equal(nodes.get('litres').hidden, true);
+
+function shows(expected, timestamp) {
+  assert.equal(nodes.get('estimate-status').hidden, true);
+  assert.equal(nodes.get('litres').hidden, false);
+  assert.equal(text('litres'), expected);
+  assert.equal(nodes.get('hw-at').dateTime, new Date(timestamp).toISOString());
+  assert.match(text('hw-at'), /^(under )?\d+ (min|hours?|days?) ago$/);
+}
+
+await evaluate('updateHotWater()');
+shows('220 L', fixture.last_recorded_estimate.recorded_at);
+assert.equal(text('last-heating'), '8 hours ago');
+assert.equal(text('last-full'), '8 hours ago');
+assert.notEqual(nodes.get('last-heating').dateTime, nodes.get('last-full').dateTime);
+
+now = clock + 35000;
+for (const [reading, expected] of [
+  [{ remaining_litres_range: { min: 150, max: 170 } }, '150–170 L'],
+  [{ remaining_litres_range: { min: 0, max: 148 } }, 'up to 148 L'],
+  [{ remaining_litres: 0 }, '0 L'],
+]) {
+  fetch = async () => ({ ok: true, json: async () => ({ ...fixture, ...reading }) });
+  await evaluate('updateHotWater()');
+  shows(expected, fixture.timestamp);
+  assert.equal(text('hw-at'), 'under 1 min ago');
+}
+
+now += 30 * 60000;
+evaluate('renderHotWater()');
+shows('0 L', fixture.timestamp);
+assert.equal(text('hw-at'), '30 min ago');
+for (const [elapsed, age] of [[60, '1 min ago'], [3600, '1 hour ago'], [86400, '1 day ago'], [172800, '2 days ago']]) {
+  assert.equal(evaluate('displayAge(Date.now() - ' + (elapsed * 1000) + ')'), age);
+}
+evaluate = page();
+shows('0 L', fixture.timestamp);
+fetch = async () => { throw Error('offline'); };
+await evaluate('updateHotWater()');
+shows('0 L', fixture.timestamp);
+fetch = async () => ({ ok: false });
+await evaluate('updateHotWater()');
+shows('0 L', fixture.timestamp);
+fetch = async () => ({ ok: true, json: async () => fixture });
+await evaluate('updateHotWater()');
+shows('0 L', fixture.timestamp);
+
+const latest = '2026-11-30T08:26:00Z';
+fetch = async () => ({ ok: true, json: async () => ({
+  ...fixture, last_known_estimate: { range: { min: 0, max: 99 }, sample_at: latest },
+}) });
+await evaluate('updateHotWater()');
+shows('up to 99 L', latest);
+
+let completeOld;
+fetch = () => new Promise(resolve => { completeOld = resolve; });
+const oldPoll = evaluate('updateHotWater()');
+fetch = async () => ({ ok: true, json: async () => fixture });
+await evaluate('updateHotWater()');
+completeOld({ ok: true, json: async () => ({ ...fixture, remaining_litres: 220 }) });
+await oldPoll;
+shows('up to 99 L', latest);
+
+const update = '2026-11-30T08:30:00Z';
+fetch = async () => ({ ok: true, json: async () => ({
+  ...fixture, remaining_litres: 95, timestamp: update,
+}) });
+await evaluate('updateHotWater()');
+shows('95 L', update);
+
+console.log('DHW dashboard: dated range and zero, offline and stale continuity, reload, and monotonic updates passed');
+
+const tankCode = embedded.slice(
+  embedded.indexOf('const formatWaterTemp ='),
+  embedded.indexOf('async function updateHeating()'),
+);
+for (const id of ['tank-top', 'tank-top-at', 'tank-bottom', 'tank-bottom-at', 'circuit-temps', 'boost-btn']) {
+  nodes.set(id, { textContent: '—', hidden: true, hasAttribute: attr => attr === 'data-tank-time' && id.endsWith('-at') });
+}
+const tank = loadDashboard();
+vm.runInContext('const waterKey = ' + dashboard + tankCode, tank);
+const probe = name => vm.runInContext(`updateTankProbe('${name}')`, tank);
+const circuit = () => vm.runInContext('updateDhwStatus()', tank);
+const json = value => ({ok: true, json: async () => value});
+const topAt = '2026-11-30T08:30:00Z';
+const bottomAt = '2026-11-30T08:29:45Z';
+let finishCircuit;
+let finishBottom;
+fetch = url => {
+  if (url === '/api/dhw/circuit') return new Promise(resolve => { finishCircuit = resolve; });
+  if (url === '/api/dhw/tank/bottom') return new Promise(resolve => { finishBottom = resolve; });
+  assert.equal(url, '/api/dhw/tank/top');
+  return Promise.resolve(json({celsius: 45.34, sample_at: topAt}));
+};
+const busyCircuit = circuit();
+const busyBottom = probe('bottom');
+await probe('top');
+assert.equal(text('tank-top'), '45.3°C');
+assert.equal(nodes.get('tank-top-at').dateTime, new Date(topAt).toISOString());
+assert.equal(text('tank-bottom'), '—');
+finishBottom(json({celsius: 34.5, sample_at: bottomAt}));
+await busyBottom;
+assert.equal(text('tank-bottom'), '34.5°C');
+assert.equal(nodes.get('tank-top-at').hidden, true);
+assert.equal(nodes.get('tank-bottom-at').hidden, true);
+assert.equal(nodes.get('tank-bottom-at').dateTime, new Date(bottomAt).toISOString());
+finishCircuit(json({ok: true, charging: true, dhw_circuit_active: true, flow_temp: 52, return_temp: 43.5}));
+await busyCircuit;
+assert.equal(text('circuit-temps'), 'DHW circuit · Flow 52.0°C · Return 43.5°C');
+assert.equal(nodes.get('circuit-temps').hidden, false);
+fetch = async url => {
+  if (url === '/api/dhw/circuit') throw Error('bus timeout');
+  if (url === '/api/dhw/tank/top') return json({celsius: 10, sample_at: bottomAt}); // older
+  return json(null);
+};
+await Promise.all([probe('top'), probe('bottom'), circuit()]);
+assert.equal(text('tank-top'), '45.3°C');
+assert.equal(text('tank-bottom'), '34.5°C');
+assert.equal(nodes.get('circuit-temps').hidden, true);
+now = Date.parse(topAt) + 105000;
+vm.runInContext("for (const probe of ['top','bottom']) renderDhwAge(document.getElementById('tank-' + probe + '-at'))", tank);
+assert.equal(nodes.get('tank-top-at').hidden, true);
+assert.equal(nodes.get('tank-bottom-at').hidden, false);
+assert.equal(text('tank-bottom-at'), '2 min ago');
+console.log('DHW dashboard: both tank probes update independently of the circuit and retain their original timestamps');

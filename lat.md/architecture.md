@@ -34,7 +34,7 @@ The DHW loop now keeps more of its state transitions in small pure helpers such 
 
 Some interface glue also uses small pure helpers for deterministic parsing and response shaping, such as heating-proxy JSON wrapping, so the LAN client shells remain thin and auditable without introducing subprocesses or duplicate policy logic.
 
-The DHW loop reads a short Multical window and two physical eBUS observations. `src/dhw_draw.rs` owns the measured balance shared by live tracking and dated restart replay in `src/dhw_hot.rs`; `src/dhw_gap.rs` separately evaluates conservative restart bounds. [[src/main.rs#apply_dhw_sample]] handles charge transitions; [[src/main.rs#write_dhw_to_pg]] persists the resulting point or NULL. The phone's cached display is never a model input.
+The DHW loop reads a short Multical window and two physical eBUS observations. `src/dhw_draw.rs` owns the measured balance shared by live tracking and dated restart replay in `src/dhw_hot.rs`; `src/dhw_gap.rs` separates strict saved-checkpoint bounds from register recovery using a source-timestamped live or independently verified archived charge anchor. [`apply_dhw_sample`](../src/main.rs) handles charge transitions; [`write_dhw_to_pg`](../src/main.rs) persists the resulting point or NULL. The phone's cached display is never a model input.
 
 The design assumes low enough contention that coarse mutexes are acceptable.
 
@@ -60,4 +60,4 @@ The service stores any non-bridge topic without a slash into `z2m_state`. The li
 
 Heating controls are proxied rather than reimplemented inside z2m-hub.
 
-z2m-hub owns the dashboard surface for heating controls, but the heating policy engine lives in a separate local service. See [[interfaces#Heating MVP proxy]].
+z2m-hub owns the dashboard surface for heating controls, but the heating policy engine lives in a separate local service. See [Heating MVP proxy](interfaces.md#heating-mvp-proxy).

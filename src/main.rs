@@ -3,13 +3,15 @@ use dhw_draw::Balance;
 mod dhw_gap;
 mod dhw_hot;
 
-use chrono::Utc;
-use dhw_gap::{MeterSample, RestartRange, IO_TIMEOUT, POLL_PERIOD};
+use chrono::{DateTime, Utc};
+use dhw_gap::{
+    GapAnchor, GapEstimate, LitresRange, MeterSample, RestartRange, IO_TIMEOUT, POLL_PERIOD,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::Html;
 use axum::routing::get;
 use axum::Json;
@@ -43,7 +45,7 @@ fn default_full_litres_max() -> f64 {
 }
 
 fn default_db_host() -> String {
-    "10.0.1.230".to_string()
+    "pi5data.chidley.home".to_string()
 }
 fn default_db_port() -> u16 {
     5432
@@ -264,6 +266,7 @@ enum ChargeObservation {
 enum Quantity {
     Known(Balance),
     Range(RestartRange),
+    Gap(GapEstimate),
     Unknown,
 }
 
@@ -276,17 +279,26 @@ impl Quantity {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DisplayEstimate {
+    Point(f64),
+    Range(LitresRange),
+}
+
 #[cfg_attr(test, derive(Clone))]
 struct DhwState {
     full_litres: f64,
     quantity: Quantity,
-    last_known: Option<(chrono::DateTime<Utc>, f64)>,
+    last_known: Option<(DateTime<Utc>, DisplayEstimate)>,
     last_sample: Option<MeterSample>,
     last_heat: Option<chrono::DateTime<Utc>>,
     full_candidate: Option<Balance>,
+    gap_anchor: Option<GapAnchor>,
     charge_had_draw: bool,
     pending_write: bool,
-    hot_reference_at: Option<chrono::DateTime<Utc>>,
+    hot_reference_at: Option<DateTime<Utc>>,
+    last_dhw_heating_at: Option<DateTime<Utc>>,
+    last_verified_full_at: Option<DateTime<Utc>>,
     multical_stale: bool,
     multical_timestamp: String,
 
@@ -372,10 +384,13 @@ async fn main() {
         last_sample: None,
         last_heat: None,
         full_candidate: None,
+        gap_anchor: None,
         charge_had_draw: false,
 
         pending_write: false,
         hot_reference_at: None,
+        last_dhw_heating_at: None,
+        last_verified_full_at: None,
         multical_stale: true,
         multical_timestamp: String::new(),
         t1_at_charge_start: 0.0,
@@ -423,6 +438,8 @@ async fn main() {
         .route("/api/lights", get(api_lights_state))
         .route("/api/dhw/boost", axum::routing::post(api_dhw_boost))
         .route("/api/dhw/status", get(api_dhw_status))
+        .route("/api/dhw/circuit", get(api_dhw_circuit))
+        .route("/api/dhw/tank/{probe}", get(api_dhw_tank_temperature))
         .route("/api/heating/status", get(api_heating_status))
         .route(
             "/api/heating/feedback",
@@ -462,36 +479,55 @@ async fn api_hot_water(State(state): State<AppState>) -> Json<serde_json::Value>
     hot_water_snapshot(state, Utc::now()).await
 }
 
+fn visible_dhw_range(s: &DhwState, now: DateTime<Utc>) -> Option<(DateTime<Utc>, LitresRange)> {
+    match s.quantity {
+        Quantity::Range(range)
+            if !s.multical_stale && !s.storage_unavailable && !s.charge_status_unavailable =>
+        {
+            Some((
+                s.last_sample.filter(|m| m.fresh_at(now))?.time,
+                range.litres,
+            ))
+        }
+        Quantity::Gap(estimate) if estimate.fresh_at(now) => {
+            Some((estimate.sample_time(), estimate.litres()))
+        }
+        _ => None,
+    }
+}
+
 async fn hot_water_snapshot(
     state: AppState,
     now: chrono::DateTime<Utc>,
 ) -> Json<serde_json::Value> {
     let dhw = state.dhw_state.lock().await;
-    let multical_stale =
-        dhw.multical_stale || dhw.last_sample.is_some_and(|sample| !sample.fresh_at(now));
+    let multical_stale = match dhw.quantity {
+        Quantity::Gap(estimate) => !estimate.meter_fresh_at(now),
+        _ => dhw.multical_stale || dhw.last_sample.is_some_and(|sample| !sample.fresh_at(now)),
+    };
     let inputs_unavailable =
         multical_stale || dhw.storage_unavailable || dhw.charge_status_unavailable;
     let estimate_unknown = multical_stale || dhw.quantity.litres().is_none();
-    let range = match dhw.quantity {
-        Quantity::Range(range) if !inputs_unavailable => Some(range.litres),
-        _ => None,
-    };
+    let range = visible_dhw_range(&dhw, now);
     let previous = dhw
         .last_known
-        .filter(|(at, _)| {
-            let age = now - *at;
-            estimate_unknown
-                && range.is_none()
-                && age >= chrono::TimeDelta::zero()
-                && age <= chrono::TimeDelta::minutes(30)
-        })
-        .map(|(at, litres)| serde_json::json!({"litres":litres,"sample_at":at.to_rfc3339()}));
+        .filter(|(at, _)| *at <= now && estimate_unknown && range.is_none())
+        .map(|(at, estimate)| match estimate {
+            DisplayEstimate::Point(litres) => {
+                serde_json::json!({"litres":litres,"sample_at":at.to_rfc3339()})
+            }
+            DisplayEstimate::Range(bounds) => {
+                serde_json::json!({"range":bounds,"sample_at":at.to_rfc3339()})
+            }
+        });
     let need_checkpoint = estimate_unknown && range.is_none() && previous.is_none();
     let mut view = serde_json::json!({
         "last_known_estimate":previous,
         "remaining_litres": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.quantity.litres()) },
-        "remaining_litres_range": range,
+        "remaining_litres_range": range.map(|(_, bounds)| bounds),
         "full_litres": dhw.full_litres,
+        "last_dhw_heating_at": dhw.last_dhw_heating_at.map(|at| at.to_rfc3339()),
+        "last_verified_full_at": dhw.last_verified_full_at.map(|at| at.to_rfc3339()),
         "hot_reference_at": dhw.hot_reference_at.filter(|_| !estimate_unknown).map(|at|at.to_rfc3339()),
         "effective_t1": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.effective_t1) },
         "charge_state": if estimate_unknown || inputs_unavailable { "unknown".to_string() } else { dhw.charge_state.to_string() },
@@ -501,7 +537,7 @@ async fn hot_water_snapshot(
         "storage_unavailable": dhw.storage_unavailable,
         "hwc_storage": (!dhw.storage_unavailable).then_some(dhw.current_hwc),
         "multical_stale": multical_stale,
-        "timestamp": if dhw.multical_timestamp.is_empty() { serde_json::Value::Null } else { serde_json::json!(dhw.multical_timestamp) },
+        "timestamp": range.map(|(at, _)| at.to_rfc3339()).or_else(|| (!dhw.multical_timestamp.is_empty()).then(|| dhw.multical_timestamp.clone())),
         "ok": true
     });
     drop(dhw);
@@ -677,16 +713,45 @@ async fn api_dhw_boost(State(state): State<AppState>) -> Json<serde_json::Value>
     }
 }
 
-async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let sfmode = ebusd_command(&state.ebusd_addr, "read -f -c 700 HwcSFMode")
+#[derive(Serialize)]
+struct DhwCircuitStatus {
+    ok: bool,
+    charging: bool,
+    sfmode: String,
+    dhw_circuit_active: bool,
+    flow_temp: Option<StorageTemp>,
+    return_temp: Option<StorageTemp>,
+}
+
+async fn read_dhw_circuit(addr: &str) -> DhwCircuitStatus {
+    let sfmode = tokio::time::timeout(IO_TIMEOUT, ebusd_command(addr, "read -f -c 700 HwcSFMode"))
         .await
+        .ok()
+        .and_then(Result::ok)
         .unwrap_or_default();
-    let status = ebusd_command(&state.ebusd_addr, "read -f -c hmu Status01")
+    let status = tokio::time::timeout(IO_TIMEOUT, ebusd_command(addr, "read -f -c hmu Status01"))
         .await
+        .ok()
+        .and_then(Result::ok)
         .unwrap_or_default();
     let dhw_circuit_active = classify_charge_status(Some(&status)) == ChargeStatus::Active;
-    let charging = sfmode == "load" || dhw_circuit_active;
     let (flow_temp, return_temp) = circuit_temps(&status);
+    DhwCircuitStatus {
+        ok: true,
+        charging: sfmode == "load" || dhw_circuit_active,
+        sfmode,
+        dhw_circuit_active,
+        flow_temp,
+        return_temp,
+    }
+}
+
+async fn api_dhw_circuit(State(state): State<AppState>) -> Json<DhwCircuitStatus> {
+    Json(read_dhw_circuit(&state.ebusd_addr).await)
+}
+
+async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let circuit = read_dhw_circuit(&state.ebusd_addr).await;
     let target_temp: f64 = ebusd_command(&state.ebusd_addr, "read -f -c 700 HwcTempDesired")
         .await
         .unwrap_or_default()
@@ -699,13 +764,13 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
 
     Json(serde_json::json!({
         "ok": true,
-        "charging": charging,
-        "sfmode": sfmode,
+        "charging": circuit.charging,
+        "sfmode": circuit.sfmode,
         "t1_hot": (!t1_ts.is_empty()).then_some(t1),
         "cylinder_temp": cylinder_temp,
-        "dhw_circuit_active": dhw_circuit_active,
-        "flow_temp": flow_temp,
-        "return_temp": return_temp,
+        "dhw_circuit_active": circuit.dhw_circuit_active,
+        "flow_temp": circuit.flow_temp,
+        "return_temp": circuit.return_temp,
         "target_temp": target_temp
     }))
 }
@@ -745,9 +810,14 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
     margin-bottom: 10px;
   }
 
-  .litres { font-size: 36px; font-weight: 700; }
-  .water-temps { margin-top: 5px; color: #bbb; font-size: 15px; }
-  .hw-age { color: #aaa; font-size: 16px; white-space: nowrap; }
+  .litres { font-size: clamp(28px, 8.75vw, 36px); font-weight: 700; line-height: 1.1; }
+  .dhw-age, .history-line { color: #aaa; font-size: 12px; }
+  .estimate-age:not([hidden]) { display: block; margin-top: 2px; }
+  .estimate-empty { color: #bbb; font-size: 18px; font-weight: 600; }
+  .water-temps { margin-top: 4px; color: #bbb; font-size: 15px; }
+  .tank-temps, .history-line { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+  .tank-temps > span, .history-line > span { white-space: nowrap; }
+  .history-line { margin-top: 5px; }
 
   .light-row {
     display: flex;
@@ -859,10 +929,21 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <div class="section">
+  <div class="section" id="dhw-card">
     <h2>Hot water</h2>
-    <p><span class="litres" id="litres">—</span><span class="hw-age" id="hw-age"></span></p>
-    <p class="water-temps" id="tank-temps">Top — · Bottom —</p>
+    <div role="group" aria-label="Last hot-water estimate">
+      <span class="estimate-empty" id="estimate-status">No estimate yet</span>
+      <span class="litres" id="litres" hidden></span>
+    </div>
+    <div class="water-temps tank-temps" id="tank-temps" role="group" aria-label="Tank temperatures">
+      <span>Top <span id="tank-top">—</span> <time class="dhw-age" id="tank-top-at" data-tank-time hidden></time></span>
+      <span>Bottom <span id="tank-bottom">—</span> <time class="dhw-age" id="tank-bottom-at" data-tank-time hidden></time></span>
+    </div>
+    <time class="dhw-age estimate-age" id="hw-at" title="Age of the last estimate" hidden></time>
+    <p class="history-line">
+      <span>Heat seen <time id="last-heating">—</time></span>
+      <span>Verified full <time id="last-full">—</time></span>
+    </p>
     <p class="water-temps" id="circuit-temps" hidden></p>
     <button class="boost-btn" id="boost-btn" onclick="boostDhw()">Boost</button>
   </div>
@@ -923,45 +1004,91 @@ const LIGHTS = ['landing', 'hall', 'top_landing'];
 
 const waterKey = 'hotWater.displayReading.v1';
 let lastWater = null;
-function validWater(r) {
-  return r && Number.isFinite(r.at) && r.at > 0 && Number.isFinite(r.min)
-    && Number.isFinite(r.max) && r.min >= 0 && r.max >= r.min;
+let waterPoll = 0;
+function datedReading(bounds, timestamp) {
+  const at = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
+  const reading = {min:bounds?.min, max:bounds?.max, at};
+  return validSavedWater(reading) ? reading : null;
 }
-function waterReading(d) {
-  const range = d.remaining_litres_range;
-  if (range) return {min:range.min, max:range.max, at:Date.parse(d.timestamp)};
-  const live = Number.isFinite(d.remaining_litres);
-  const last = d.last_known_estimate ?? d.last_recorded_estimate;
-  const litres = live ? d.remaining_litres : last?.litres;
-  return {min:litres, max:litres, at:Date.parse(live ? d.timestamp : last?.sample_at ?? last?.recorded_at)};
+function observation(value, at) {
+  return datedReading({min:value, max:value}, at);
+}
+function validSavedWater(r) {
+  return r && Number.isFinite(r.min) && Number.isFinite(r.max) && r.min >= 0
+    && r.max >= r.min && Number.isFinite(r.at) && r.at > 0;
+}
+function displayAge(at) {
+  const minutes = Math.max(0, Math.floor((Date.now() - at) / 60000));
+  if (minutes === 0) return 'under 1 min ago';
+  if (minutes < 60) return minutes + ' min ago';
+  const [amount, unit] = minutes < 1440
+    ? [Math.floor(minutes / 60), 'hour'] : [Math.floor(minutes / 1440), 'day'];
+  return amount + ' ' + unit + (amount === 1 ? '' : 's') + ' ago';
+}
+function renderDhwAge(time) {
+  const at = Date.parse(time.dateTime);
+  if (time.hasAttribute('data-tank-time')) {
+    // Recent probe ages add noise; show the age when a probe falls behind.
+    time.hidden = Date.now() - at < 120000;
+  }
+  time.textContent = displayAge(at);
+}
+function showDhwAge(id, at) {
+  const time = document.getElementById(id);
+  time.dateTime = new Date(at).toISOString();
+  renderDhwAge(time);
+}
+function litresText({min,max}) {
+  if (min === 0 && max > 0) return 'up to ' + Math.round(max) + ' L';
+  return (min === max ? Math.round(min) : Math.round(min) + '–' + Math.round(max)) + ' L';
 }
 function renderHotWater() {
-  const amount = document.getElementById('litres'), age = document.getElementById('hw-age');
-  if (!lastWater) { amount.textContent = 'No estimate yet'; age.textContent = ''; return; }
-  const {min,max,at} = lastWater, minutes = Math.max(0, Math.floor((Date.now()-at)/60000));
-  amount.textContent = (min === max ? Math.round(min) : Math.round(min) + '–' + Math.round(max)) + ' L';
-  const elapsed = minutes < 1 ? 'just now' : minutes < 60 ? minutes + ' min ago'
-    : minutes < 1440 ? Math.floor(minutes/60) + ' h ago' : Math.floor(minutes/1440) + ' d ago';
-  age.textContent = ' · updated ' + elapsed;
+  const status = document.getElementById('estimate-status');
+  const amount = document.getElementById('litres');
+  const time = document.getElementById('hw-at');
+  status.hidden = !!lastWater;
+  amount.hidden = time.hidden = !lastWater;
+  amount.textContent = lastWater ? litresText(lastWater) : '';
+  if (lastWater) showDhwAge('hw-at', lastWater.at);
+}
+function showHistoryAge(id, value) {
+  const at = typeof value === 'string' ? Date.parse(value) : NaN;
+  if (Number.isFinite(at)) showDhwAge(id, at);
 }
 try {
   const saved = JSON.parse(localStorage.getItem(waterKey));
-  if (validWater(saved)) lastWater = saved;
+  if (validSavedWater(saved)) lastWater = saved;
 } catch {}
 renderHotWater();
 async function updateHotWater() {
+  const poll = ++waterPoll;
   try {
     const response = await fetch('/api/hot-water');
-    if (!response.ok) return;
+    if (!response.ok || poll !== waterPoll) return;
     const data = await response.json();
-    if (!data.ok) return;
-    const reading = waterReading(data);
-    if (validWater(reading) && (!lastWater || reading.at >= lastWater.at)) {
-      lastWater = reading;
-      renderHotWater();
-      try { localStorage.setItem(waterKey, JSON.stringify(reading)); } catch {}
+    if (!data.ok || poll !== waterPoll) return;
+    showHistoryAge('last-heating', data.last_dhw_heating_at);
+    showHistoryAge('last-full', data.last_verified_full_at);
+
+    const saved = data.last_known_estimate;
+    const stored = data.last_recorded_estimate;
+    const current = datedReading(data.remaining_litres_range, data.timestamp)
+      || observation(data.remaining_litres, data.timestamp);
+    const before = lastWater;
+    for (const reading of [
+      datedReading(saved?.range, saved?.sample_at) || observation(saved?.litres, saved?.sample_at),
+      observation(stored?.litres, stored?.recorded_at)
+    ]) {
+      if (reading && (!lastWater || reading.at > lastWater.at)) lastWater = reading;
     }
-  } catch {}
+    if (current && (!lastWater || current.at >= lastWater.at)) lastWater = current;
+    if (lastWater !== before) {
+      try { localStorage.setItem(waterKey, JSON.stringify(lastWater)); } catch {}
+    }
+    renderHotWater();
+  } catch {
+    // Keep the last good reading and its original timestamp when fetch fails.
+  }
 }
 
 function buildLights() {
@@ -1014,20 +1141,44 @@ async function boostDhw() {
   } catch(e) { console.error(e); }
 }
 
-function showWaterTemps(d) {
-  const temp = c => Number.isFinite(c) ? c.toFixed(1) + '°C' : '—';
-  document.getElementById('tank-temps').textContent = 'Top ' + temp(d.t1_hot) + ' · Bottom ' + temp(d.cylinder_temp);
-  const circuit = document.getElementById('circuit-temps');
-  circuit.hidden = !d.dhw_circuit_active;
-  circuit.textContent = circuit.hidden ? '' : 'Flow ' + temp(d.flow_temp) + ' · Return ' + temp(d.return_temp);
+const formatWaterTemp = c => Number.isFinite(c) ? c.toFixed(1) + '°C' : '—';
+const tankReadingAt = {top: -Infinity, bottom: -Infinity};
+async function updateTankProbe(probe) {
+  try {
+    const response = await fetch('/api/dhw/tank/' + probe);
+    if (!response.ok) return;
+    const reading = await response.json();
+    const at = typeof reading?.sample_at === 'string' ? Date.parse(reading.sample_at) : NaN;
+    if (!Number.isFinite(reading?.celsius) || !Number.isFinite(at) || at <= tankReadingAt[probe]) return;
+    tankReadingAt[probe] = at;
+    document.getElementById('tank-' + probe).textContent = formatWaterTemp(reading.celsius);
+    showDhwAge('tank-' + probe + '-at', at);
+  } catch {
+    // Keep the last reading for this probe, including its original time.
+  }
 }
 
+function updateTankTemps() {
+  updateTankProbe('top');
+  updateTankProbe('bottom');
+}
+
+function showCircuitTemps(d) {
+  const circuit = document.getElementById('circuit-temps');
+  circuit.hidden = !d.dhw_circuit_active;
+  circuit.textContent = circuit.hidden ? '' : 'DHW circuit · Flow ' + formatWaterTemp(d.flow_temp)
+    + ' · Return ' + formatWaterTemp(d.return_temp);
+}
+
+let circuitPending = false;
 async function updateDhwStatus() {
+  if (circuitPending) return;
+  circuitPending = true;
   try {
-    const r = await fetch('/api/dhw/status');
+    const r = await fetch('/api/dhw/circuit');
     const d = await r.json();
     if (!r.ok || !d.ok) throw new Error('DHW status unavailable');
-    showWaterTemps(d);
+    showCircuitTemps(d);
     const btn = document.getElementById('boost-btn');
     if (d.charging) {
       btn.textContent = 'Boosting…';
@@ -1036,7 +1187,11 @@ async function updateDhwStatus() {
       btn.textContent = 'Boost';
       btn.className = 'boost-btn';
     }
-  } catch(e) { showWaterTemps({}); console.error(e); }
+  } catch {
+    showCircuitTemps({});
+  } finally {
+    circuitPending = false;
+  }
 }
 
 async function updateHeating() {
@@ -1136,11 +1291,15 @@ try { restoreComfort(); } catch { comfort('result').textContent = 'Unable to rea
 buildLights();
 updateHotWater();
 updateLights();
+updateTankTemps();
 updateDhwStatus();
 updateHeating();
 setInterval(updateHotWater, 30000);
-setInterval(renderHotWater, 10000);
+setInterval(() => {
+  document.querySelectorAll('#dhw-card time[datetime]').forEach(renderDhwAge);
+}, 10000);
 setInterval(updateLights, 5000);
+setInterval(updateTankTemps, 10000);
 setInterval(updateDhwStatus, 10000);
 setInterval(updateHeating, 15000);
 </script>
@@ -1239,6 +1398,47 @@ async fn relay_heating_request(request: reqwest::RequestBuilder) -> Json<serde_j
     .await
     .map_err(|e| e.to_string());
     Json(heating_proxy_json(result, true))
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TankProbe {
+    Top,
+    Bottom,
+}
+
+const TANK_TOP_QUERY: &str = "SELECT dhw_t1::float8, time FROM multical
+    WHERE time BETWEEN now() - interval '1 hour' AND now()
+      AND dhw_t1::float8 >= 1.1754943508222875e-38::float8 AND dhw_t1 < 100
+    ORDER BY time DESC LIMIT 1";
+const TANK_BOTTOM_QUERY: &str = "SELECT value::float8, time FROM ebusd_poll
+    WHERE field = 'HwcStorageTemp' AND time BETWEEN now() - interval '1 hour' AND now()
+      AND value::float8 >= 1.1754943508222875e-38::float8 AND value < 100
+    ORDER BY time DESC LIMIT 1";
+
+#[derive(Debug, PartialEq, Serialize)]
+struct TankTemperature {
+    celsius: f64,
+    sample_at: String,
+}
+
+async fn latest_tank_temperature(pg: &dyn PgAccess, probe: TankProbe) -> Option<TankTemperature> {
+    let query = match probe {
+        TankProbe::Top => TANK_TOP_QUERY,
+        TankProbe::Bottom => TANK_BOTTOM_QUERY,
+    };
+    let (celsius, sample_at) = tokio::time::timeout(IO_TIMEOUT, pg.query_f64(query))
+        .await
+        .ok()?;
+    (plausible_water_temp(celsius) && DateTime::parse_from_rfc3339(&sample_at).is_ok())
+        .then_some(TankTemperature { celsius, sample_at })
+}
+
+async fn api_dhw_tank_temperature(
+    State(state): State<AppState>,
+    Path(probe): Path<TankProbe>,
+) -> Json<Option<TankTemperature>> {
+    Json(latest_tank_temperature(state.pg.as_ref(), probe).await)
 }
 
 const CURRENT_T1_QUERY: &str = "SELECT t1, time FROM ( \
@@ -1422,6 +1622,13 @@ fn break_dhw_continuity(s: &mut DhwState) {
     forget_charge(s);
 }
 
+fn invalidate_dhw(s: &mut DhwState, reason: &str) {
+    if !matches!(s.quantity, Quantity::Unknown) {
+        info!("DHW estimate invalidated: {reason}");
+    }
+    break_dhw_continuity(s);
+}
+
 fn advance_intermediate_rows(s: &mut DhwState, cfg: &DhwConfig, rows: &[MeterSample]) -> bool {
     let (Some(old), Some((_, earlier))) = (s.last_sample, rows.split_last()) else {
         return false;
@@ -1429,8 +1636,8 @@ fn advance_intermediate_rows(s: &mut DhwState, cfg: &DhwConfig, rows: &[MeterSam
     let mut write = false;
     for &m in earlier.iter().filter(|m| m.time > old.time) {
         let p = s.last_sample.unwrap();
-        if !m.follows(p) {
-            break_dhw_continuity(s);
+        if !matches!(s.quantity, Quantity::Gap(_)) && !m.follows(p) {
+            invalidate_dhw(s, "intermediate meter sample broke continuity");
             return s.pending_write;
         }
         if s.charge_observation == ChargeObservation::Charging
@@ -1441,7 +1648,7 @@ fn advance_intermediate_rows(s: &mut DhwState, cfg: &DhwConfig, rows: &[MeterSam
         if let Quantity::Known(b) = &mut s.quantity {
             let before = b.litres();
             if !b.advance(m, None, cfg) {
-                break_dhw_continuity(s);
+                invalidate_dhw(s, "intermediate meter sample rejected by draw balance");
                 return s.pending_write;
             }
             write |= before != b.litres()
@@ -1453,8 +1660,12 @@ fn advance_intermediate_rows(s: &mut DhwState, cfg: &DhwConfig, rows: &[MeterSam
                 forget_charge(s);
             }
         }
-        if matches!(s.quantity, Quantity::Range(_)) && (p.volume != m.volume || m.flow != Some(0.))
-        {
+        let still_supported = match &mut s.quantity {
+            Quantity::Range(range) => range.still_supported_meter(m),
+            Quantity::Gap(estimate) => estimate.advance(m, None, cfg),
+            _ => true,
+        };
+        if !still_supported {
             s.quantity = Quantity::Unknown;
         }
         s.last_sample = Some(m);
@@ -1471,6 +1682,9 @@ fn apply_dhw_sample(
     lower: Option<StorageTemp>,
 ) -> bool {
     let lower = lower.map(|v| v.0);
+    if status == ChargeStatus::Active {
+        s.gap_anchor = None;
+    }
     s.storage_unavailable = lower.is_none();
     s.charge_status_unavailable = status == ChargeStatus::Unknown;
     if let Some(v) = lower {
@@ -1480,18 +1694,33 @@ fn apply_dhw_sample(
         s.multical_timestamp = m.time.to_rfc3339();
     }
     let previous = s.last_sample;
-    s.last_sample = sample.filter(|m| m.fresh_at(now) && m.inputs().is_some());
+    let register_range = matches!(s.quantity, Quantity::Gap(_));
+    let meter_fresh = |m: MeterSample| {
+        if register_range {
+            m.range_fresh_at(now)
+        } else {
+            m.fresh_at(now)
+        }
+    };
+    s.last_sample = sample.filter(|m| meter_fresh(*m) && m.inputs().is_some());
     s.multical_stale = s.last_sample.is_none();
     let Some(m) = s.last_sample else {
-        break_dhw_continuity(s);
+        let reason = match sample {
+            None => "no meter sample returned",
+            Some(m) if !meter_fresh(m) => "meter sample outside freshness limit",
+            Some(_) => "invalid meter values",
+        };
+        invalidate_dhw(s, reason);
         return s.pending_write;
     };
     let (volume, t1, flow) = m.inputs().unwrap();
     s.current_t1 = t1;
-    if previous.is_some_and(|p| !m.follows(p) || (p.time == m.time && m.inputs() != p.inputs()))
-        || s.last_heat.is_some_and(|t| now - t > HEAT_OBSERVATION_GAP)
+    if !register_range
+        && previous.is_some_and(|p| !m.follows(p) || (p.time == m.time && m.inputs() != p.inputs()))
     {
-        break_dhw_continuity(s);
+        invalidate_dhw(s, "meter samples broke continuity");
+    } else if !register_range && s.last_heat.is_some_and(|t| now - t > HEAT_OBSERVATION_GAP) {
+        invalidate_dhw(s, "live heat observations expired");
     }
     let heat = lower.filter(|_| status != ChargeStatus::Unknown);
     if heat.is_some() {
@@ -1510,10 +1739,17 @@ fn apply_dhw_sample(
             s.quantity = Quantity::Unknown;
         }
     }
+    if let Quantity::Gap(estimate) = &mut s.quantity {
+        // A recent history check supports a range through a missed live eBUS
+        // poll. Any observed DHW operation or contradictory sample clears it.
+        if status == ChargeStatus::Active || !estimate.advance(m, lower, cfg) {
+            s.quantity = Quantity::Unknown;
+        }
+    }
     let before = s.quantity.litres();
     if let Quantity::Known(b) = &mut s.quantity {
         if !b.advance(m, lower, cfg) {
-            break_dhw_continuity(s);
+            invalidate_dhw(s, "meter sample rejected by draw balance");
             return s.pending_write;
         }
     }
@@ -1561,6 +1797,7 @@ fn apply_dhw_sample(
                 if let Some(candidate) = s.full_candidate.take().filter(|_| hwc >= 45. && t1 >= 44.)
                 {
                     s.quantity = Quantity::Known(candidate);
+                    s.last_verified_full_at = Some(now);
                     s.charge_state = if candidate.litres() == s.full_litres {
                         DhwChargeState::Full
                     } else {
@@ -1623,12 +1860,51 @@ fn apply_hot_reference(s: &mut DhwState, r: dhw_hot::Reference, b: Balance) {
     );
 }
 
+fn remember_gap_anchor(
+    s: &mut DhwState,
+    now: DateTime<Utc>,
+    status: ChargeStatus,
+    hwc: Option<StorageTemp>,
+) {
+    if let (ChargeStatus::Idle, Some(StorageTemp(lower)), Quantity::Known(b)) =
+        (status, hwc, s.quantity)
+    {
+        if b.sample().fresh_at(now) {
+            s.gap_anchor = GapAnchor::new(b.sample(), b.litres(), lower);
+        }
+    }
+}
+
+async fn last_observed_dhw_heating(
+    pg: &(impl tokio_postgres::GenericClient + Sync),
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
+    pg.query_opt(
+        "SELECT time FROM ebusd_poll_text WHERE field='Statuscode'
+         AND value='Warm_Water_Compressor_active'
+         AND time BETWEEN $1::timestamptz - interval '7 days' AND $1
+         ORDER BY time DESC LIMIT 1",
+        &[&now],
+    )
+    .await?
+    .map(|row| row.try_get(0))
+    .transpose()
+}
+
 fn remember_phone_estimate(s: &mut DhwState, now: chrono::DateTime<Utc>) {
-    if let (Some(q), Some(m)) = (
+    let estimate = if let (Some(q), Some(m)) = (
         s.quantity.litres(),
-        s.last_sample.filter(|m| m.fresh_at(now)),
+        s.last_sample
+            .filter(|m| !s.multical_stale && m.fresh_at(now)),
     ) {
-        s.last_known = Some((m.time, q));
+        Some((m.time, DisplayEstimate::Point(q)))
+    } else {
+        visible_dhw_range(s, now).map(|(at, bounds)| (at, DisplayEstimate::Range(bounds)))
+    };
+    if let Some((at, estimate)) = estimate {
+        if s.last_known.is_none_or(|(last_at, _)| at >= last_at) {
+            s.last_known = Some((at, estimate));
+        }
     }
 }
 
@@ -1691,6 +1967,7 @@ async fn dhw_tracking_loop(
     let mut recent_charge = None;
     let mut previous_status = ChargeStatus::Unknown;
     let mut next_replay = tokio::time::Instant::now();
+    let mut next_charge_history = tokio::time::Instant::now();
     let mut interval = tokio::time::interval(POLL_PERIOD);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1703,14 +1980,14 @@ async fn dhw_tracking_loop(
             tokio::time::timeout(IO_TIMEOUT, read_charge_status(ebusd_addr)),
             tokio::time::timeout(IO_TIMEOUT, get_hwc_storage_temp(ebusd_addr)),
         );
-        let window = sample.ok().and_then(|result| match result {
-            Ok(rows) => Some(rows),
-            Err(e) => {
+        let (window, meter_problem) = match sample {
+            Ok(Ok(rows)) => (rows, None),
+            Ok(Err(e)) => {
                 warn!("DHW Multical read failed: {e}");
-                None
+                (Vec::new(), Some("meter query failed"))
             }
-        });
-        let window = window.unwrap_or_default();
+            Err(_) => (Vec::new(), Some("meter query timed out")),
+        };
         let sample = window.last().copied();
         let charge_status = charge_status.unwrap_or(ChargeStatus::Unknown);
         let hwc = hwc.ok().flatten();
@@ -1743,6 +2020,9 @@ async fn dhw_tracking_loop(
 
         let now = Utc::now();
         let mut s = state.lock().await;
+        if let Some(reason) = meter_problem {
+            invalidate_dhw(&mut s, reason);
+        }
         let mut should_write = advance_intermediate_rows(&mut s, cfg, &window);
         should_write |= apply_dhw_sample(&mut s, cfg, sample, now, charge_status, hwc);
         if charge_status == ChargeStatus::Active && previous_status != ChargeStatus::Active {
@@ -1755,14 +2035,17 @@ async fn dhw_tracking_loop(
         {
             recent_charge = None;
         }
-        if let Some(meter) = sample.filter(|m| m.fresh_at(now) && m.inputs().is_some()) {
-            if charge_status == ChargeStatus::Idle
-                && hwc.is_some()
-                && (s.quantity.litres().is_none() || recent_charge.is_some())
+        if let Some(meter) = sample.filter(|m| m.range_fresh_at(now) && m.inputs().is_some()) {
+            let live_heat_available = charge_status == ChargeStatus::Idle && hwc.is_some();
+            if charge_status != ChargeStatus::Active
+                && (s.quantity.litres().is_none()
+                    || (live_heat_available && recent_charge.is_some()))
                 && tokio::time::Instant::now() >= next_replay
             {
-                next_replay = tokio::time::Instant::now() + Duration::from_secs(60);
+                let refresh = if live_heat_available { 60 } else { 30 };
+                next_replay = tokio::time::Instant::now() + Duration::from_secs(refresh);
                 let capacity = s.full_litres;
+                let mut gap_anchor = s.gap_anchor.filter(|_| s.quantity.litres().is_none());
                 drop(s);
                 let found = tokio::time::timeout(IO_TIMEOUT, async {
                     let client = pg.connect().await?;
@@ -1771,24 +2054,87 @@ async fn dhw_tracking_loop(
                 .await;
                 s = state.lock().await;
                 match found {
-                    Ok(Ok(Some((r, b))))
-                        if meter.fresh_at(Utc::now())
-                            && recent_charge.is_none_or(|charge| {
-                                r.at >= charge - chrono::TimeDelta::seconds(60)
-                            }) =>
-                    {
-                        apply_hot_reference(&mut s, r, b);
-                        recent_charge = None;
-                        should_write = true;
+                    Ok(Ok(Some(recovered))) => {
+                        s.last_verified_full_at =
+                            s.last_verified_full_at.max(Some(recovered.full_at));
+                        if recent_charge.is_none_or(|charge| {
+                            recovered.full_at >= charge - chrono::TimeDelta::seconds(60)
+                        }) {
+                            if let Some((r, b)) = recovered
+                                .point
+                                .filter(|_| live_heat_available && meter.fresh_at(Utc::now()))
+                            {
+                                apply_hot_reference(&mut s, r, b);
+                                recent_charge = None;
+                                should_write = true;
+                            } else {
+                                gap_anchor = gap_anchor.or(recovered.register_anchor);
+                            }
+                        }
                     }
                     Ok(Err(err)) => warn!("DHW hot-history check unavailable: {err}"),
                     Err(_) => warn!("DHW hot-history check timed out"),
                     _ => (),
                 }
+                if let Some(anchor) = gap_anchor {
+                    if s.quantity.litres().is_none() && meter.range_fresh_at(Utc::now()) {
+                        drop(s);
+                        let gap = tokio::time::timeout(IO_TIMEOUT, async {
+                            let client = pg.connect().await?;
+                            dhw_gap::recover_register_gap(
+                                &client,
+                                anchor,
+                                meter,
+                                Utc::now(),
+                                charge_status,
+                                hwc,
+                                cfg,
+                            )
+                            .await
+                        })
+                        .await;
+                        s = state.lock().await;
+                        match gap {
+                            Ok(Ok(Some(estimate))) if estimate.fresh_at(Utc::now()) => {
+                                if !matches!(s.quantity, Quantity::Gap(_)) {
+                                    info!(
+                                        "DHW recovered register estimate: {:?}",
+                                        estimate.litres()
+                                    );
+                                }
+                                s.quantity = Quantity::Gap(estimate);
+                            }
+                            Ok(Ok(_)) if matches!(s.quantity, Quantity::Gap(_)) => {
+                                s.quantity = Quantity::Unknown;
+                            }
+                            Ok(Err(err)) => warn!("DHW gap history unavailable: {err}"),
+                            Err(_) => warn!("DHW gap history timed out"),
+                            _ => (),
+                        }
+                    }
+                }
             }
         }
+        remember_gap_anchor(&mut s, Utc::now(), charge_status, hwc);
         remember_phone_estimate(&mut s, Utc::now());
         persist_dhw_tick(&mut s, should_write, pg.as_ref()).await;
+        drop(s);
+        if tokio::time::Instant::now() >= next_charge_history {
+            next_charge_history = tokio::time::Instant::now() + Duration::from_secs(60);
+            let history = tokio::time::timeout(IO_TIMEOUT, async {
+                let client = pg.connect().await?;
+                last_observed_dhw_heating(&client, Utc::now()).await
+            })
+            .await;
+            match history {
+                Ok(Ok(last_seen)) => {
+                    let mut s = state.lock().await;
+                    s.last_dhw_heating_at = s.last_dhw_heating_at.max(last_seen);
+                }
+                Ok(Err(err)) => warn!("DHW charge history unavailable: {err}"),
+                Err(_) => warn!("DHW charge history timed out"),
+            }
+        }
     }
 }
 
@@ -2096,10 +2442,13 @@ mod tests {
             last_sample: None,
             last_heat: None,
             full_candidate: None,
+            gap_anchor: None,
             charge_had_draw: false,
 
             pending_write: false,
             hot_reference_at: None,
+            last_dhw_heating_at: None,
+            last_verified_full_at: None,
             multical_stale: false,
             multical_timestamp: "2026-01-01T00:00:00Z".to_string(),
             t1_at_charge_start: 40.0,
@@ -2603,6 +2952,7 @@ mod tests {
 
         let cfg = HubConfig::load(&missing);
 
+        assert_eq!(cfg.database.host, "pi5data.chidley.home");
         assert_eq!(cfg.dhw.full_litres, 220.0);
         assert_eq!(cfg.dhw.t1_decay_rate, 0.25);
         assert_eq!(cfg.dhw.full_litres_min, 160.0);
@@ -2625,6 +2975,7 @@ gap_dissolved = 2.0
         )
         .expect("config should parse");
 
+        assert_eq!(cfg.database.host, "pi5data.chidley.home");
         assert_eq!(cfg.dhw.full_litres, 190.0);
         assert_eq!(cfg.dhw.full_litres_min, 160.0);
         assert_eq!(cfg.dhw.full_litres_max, 220.0);
@@ -3681,10 +4032,15 @@ gap_dissolved = 2.0
         assert!(view["remaining_litres"].is_null());
         assert_eq!(view["last_known_estimate"]["litres"], 210.);
         assert_eq!(view["last_known_estimate"]["sample_at"], now.to_rfc3339());
-        state.dhw_state.lock().await.last_known =
-            Some((now - chrono::TimeDelta::minutes(31), 210.));
+        let earlier = now - chrono::TimeDelta::minutes(31);
+        state.dhw_state.lock().await.last_known = Some((earlier, DisplayEstimate::Point(210.)));
         let Json(view) = api_hot_water(State(state)).await;
-        assert!(view["last_known_estimate"].is_null());
+        assert_eq!(
+            view["last_known_estimate"]["sample_at"],
+            earlier.to_rfc3339()
+        );
+        assert_eq!(view["last_known_estimate"]["litres"], 210.);
+        assert!(view["remaining_litres"].is_null());
     }
 
     #[tokio::test]
@@ -3765,6 +4121,86 @@ gap_dissolved = 2.0
 
         assert_eq!(resp["ok"], serde_json::json!(false));
         assert!(resp["error"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn tank_temperature_http_reads_each_probe_without_ebus() {
+        let ebus = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let top_at = "2026-11-30T09:11:40Z";
+        let bottom_at = "2026-11-30T09:11:36Z";
+        let state = AppState {
+            ebusd_addr: ebus.local_addr().unwrap().to_string(),
+            ..test_app_state(Arc::new(
+                FakePg::default()
+                    .with_query_result(TANK_TOP_QUERY, 45.34, top_at)
+                    .with_query_result(TANK_BOTTOM_QUERY, 34.5, bottom_at),
+            ))
+        };
+        let app = axum::Router::new()
+            .route("/api/dhw/tank/{probe}", get(api_dhw_tank_temperature))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for (probe, celsius, sample_at) in [("top", 45.34, top_at), ("bottom", 34.5, bottom_at)] {
+            let reply = client
+                .get(format!("http://{addr}/api/dhw/tank/{probe}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(
+                reply.json::<serde_json::Value>().await.unwrap(),
+                serde_json::json!({"celsius": celsius, "sample_at": sample_at})
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/api/dhw/tank/flow"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), ebus.accept())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dhw_circuit_reads_only_charge_mode_and_circuit_status() {
+        let commands = Arc::new(StdMutex::new(Vec::new()));
+        let replies = Arc::new(std::collections::HashMap::from([
+            ("read -f -c 700 HwcSFMode".to_string(), "auto"),
+            (
+                "read -f -c hmu Status01".to_string(),
+                "52.0;43.5;10.0;60.0;48.2;hwc",
+            ),
+        ]));
+        let (ebusd_addr, ebusd) = spawn_ebusd_test_server(replies, commands.clone()).await;
+        let state = AppState {
+            ebusd_addr,
+            ..test_app_state(dead_test_pg())
+        };
+        let Json(status) = api_dhw_circuit(State(state)).await;
+        assert!(status.charging && status.dhw_circuit_active);
+        assert_eq!(status.flow_temp, Some(StorageTemp(52.0)));
+        assert_eq!(status.return_temp, Some(StorageTemp(43.5)));
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            &["read -f -c 700 HwcSFMode", "read -f -c hmu Status01"]
+        );
+        ebusd.await.unwrap();
     }
 
     #[tokio::test]
@@ -4897,6 +5333,26 @@ gap_dissolved = 2.0
             serde_json::json!({"min": 147.0, "max": 157.0})
         );
 
+        let cold_state = test_app_state(dead_test_pg());
+        {
+            let mut s = cold_state.dhw_state.lock().await;
+            s.quantity = Quantity::Range(range);
+            s.last_sample = Some(meter);
+            let cold = sample(meter.time + chrono::TimeDelta::seconds(10), 139840., 38.);
+            let rebound = sample(meter.time + chrono::TimeDelta::seconds(20), 139840., 44.85);
+            advance_intermediate_rows(&mut s, &test_cfg(), &[cold, rebound]);
+            apply_dhw_sample(
+                &mut s,
+                &test_cfg(),
+                Some(rebound),
+                rebound.time,
+                ChargeStatus::Idle,
+                Some(StorageTemp(41.5)),
+            );
+        }
+        let Json(view) = api_hot_water(State(cold_state)).await;
+        assert!(view["remaining_litres"].is_null() && view["remaining_litres_range"].is_null());
+
         for bad_sample_sql in [
             "DELETE FROM multical WHERE time = '2026-11-28 18:23:50+00'",
             "UPDATE multical SET dhw_volume_v1 = 0 WHERE time = '2026-11-28 18:23:50+00'",
@@ -4918,6 +5374,274 @@ gap_dissolved = 2.0
         .await
         .unwrap();
         assert!(prove_range(41.5, 220.0).await.unwrap().is_none());
+        pg.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter() {
+        let mut client = real_pg_client().await;
+        let pg = client.transaction().await.unwrap();
+        pg.batch_execute(
+            "CREATE TEMP TABLE dhw (LIKE dhw);
+             CREATE TEMP TABLE multical (LIKE multical);
+             CREATE TEMP TABLE ebusd_poll_text (time timestamptz, field text, value text);
+             CREATE TEMP TABLE ebusd_poll (time timestamptz, field text, value float8);
+             INSERT INTO dhw (time, remaining_litres, charge_state) VALUES
+                 ('2026-11-29 23:43:01+00', 220, 'full'),
+                 ('2026-11-30 00:28:35+00', NULL, 'unknown');
+             INSERT INTO multical (time, dhw_volume_v1, dhw_t1, dhw_flow)
+                 SELECT t, 140140, 47.84, 0 FROM generate_series(
+                 '2026-11-29 23:38:30+00'::timestamptz,
+                 '2026-11-29 23:42:50+00', '10 s') AS t;
+             INSERT INTO multical (time, dhw_volume_v1, dhw_t1, dhw_flow) VALUES
+                 ('2026-11-30 07:55:30+00', 140190, 45.7, NULL),
+                 ('2026-11-30 07:55:40+00', 140200, 45.65, 360),
+                 ('2026-11-30 07:55:50+00', 140200, 45.65, 0);
+             INSERT INTO ebusd_poll_text VALUES
+                 ('2026-11-29 23:38:25+00', 'Statuscode', 'Warm_Water_Compressor_active'),
+                 ('2026-11-29 23:40:15+00', 'Statuscode', 'Warm_Water_Compressor_active'),
+                 ('2026-11-29 23:42:06+00', 'Statuscode', 'Warm_Water_Compressor_active');
+             INSERT INTO ebusd_poll_text
+                 SELECT t, 'Statuscode', 'Heating_Compressor_active' FROM generate_series(
+                 '2026-11-29 23:42:39+00'::timestamptz, '2026-11-30 07:55:50+00', '5 min') AS t;
+             INSERT INTO ebusd_poll_text VALUES
+                 ('2026-11-30 07:55:19+00','Statuscode','Heating_Compressor_active');
+             INSERT INTO ebusd_poll VALUES
+                 ('2026-11-30 07:55:20+00','HwcStorageTemp',45.5);
+             INSERT INTO ebusd_poll VALUES
+                 ('2026-11-29 23:38:24+00','HwcStorageTemp',44.5),
+                 ('2026-11-29 23:38:55+00','HwcStorageTemp',45),
+                 ('2026-11-29 23:39:25+00','HwcStorageTemp',45),
+                 ('2026-11-30 07:50:29+00','YieldHwc',9561);
+             INSERT INTO ebusd_poll
+                 SELECT t, 'HwcStorageTemp', 45.5 FROM generate_series(
+                 '2026-11-29 23:40:08+00'::timestamptz, '2026-11-30 07:55:50+00', '120 s') AS t;
+             INSERT INTO ebusd_poll
+                 SELECT t, 'YieldHwc', 9561 FROM generate_series(
+                 '2026-11-29 23:39:27+00'::timestamptz, '2026-11-30 07:55:50+00', '58 min') AS t;",
+        )
+        .await
+        .unwrap();
+        let cfg = test_cfg();
+        let endpoint = dhw_gap::latest_meter(&pg).await.unwrap().unwrap();
+        let archive = || dhw_hot::recover(&pg, endpoint, &cfg, 220.);
+        let found = archive().await.unwrap().unwrap();
+        let full = "2026-11-29T23:42:39Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(found.full_at, full);
+        assert!(found.point.is_none());
+        let anchor = found.register_anchor.unwrap();
+        let bound = || {
+            dhw_gap::recover_register_gap(
+                &pg,
+                anchor,
+                endpoint,
+                endpoint.time,
+                ChargeStatus::Idle,
+                Some(StorageTemp(45.5)),
+                &cfg,
+            )
+        };
+        let range = bound().await.unwrap().unwrap();
+        let archive_only = |status| {
+            dhw_gap::recover_register_gap(
+                &pg,
+                anchor,
+                endpoint,
+                endpoint.time + chrono::TimeDelta::seconds(40),
+                status,
+                None,
+                &cfg,
+            )
+        };
+        let fallback = archive_only(ChargeStatus::Unknown).await.unwrap().unwrap();
+        assert_eq!(fallback.litres(), range.litres());
+        assert!(archive_only(ChargeStatus::Active).await.unwrap().is_none());
+        let state = test_app_state(dead_test_pg());
+        {
+            let mut s = state.dhw_state.lock().await;
+            s.last_sample = Some(endpoint);
+            s.last_verified_full_at = Some(full);
+            s.quantity = Quantity::Gap(fallback);
+            remember_phone_estimate(&mut s, endpoint.time + chrono::TimeDelta::seconds(40));
+        }
+        let Json(view) = hot_water_snapshot(
+            state.clone(),
+            endpoint.time + chrono::TimeDelta::seconds(40),
+        )
+        .await;
+        assert_eq!(view["multical_stale"], false);
+        assert!(view["remaining_litres"].is_null());
+        assert_eq!(view["last_verified_full_at"], full.to_rfc3339());
+        assert_eq!(
+            view["remaining_litres_range"],
+            serde_json::json!({"min":150.,"max":170.})
+        );
+
+        let next = sample(
+            endpoint.time + chrono::TimeDelta::seconds(50),
+            140210.,
+            45.6,
+        );
+        {
+            let mut s = state.dhw_state.lock().await;
+            assert!(!apply_dhw_sample(
+                &mut s,
+                &cfg,
+                Some(next),
+                next.time,
+                ChargeStatus::Unknown,
+                None
+            ));
+            remember_phone_estimate(&mut s, next.time);
+        }
+        let Json(view) = hot_water_snapshot(state.clone(), next.time).await;
+        assert_eq!(
+            view["remaining_litres_range"],
+            serde_json::json!({"min":140.,"max":160.})
+        );
+        let Json(stale) =
+            hot_water_snapshot(state, next.time + chrono::TimeDelta::seconds(61)).await;
+        assert!(stale["remaining_litres_range"].is_null());
+        assert_eq!(
+            stale["last_known_estimate"],
+            serde_json::json!({
+                "sample_at": next.time.to_rfc3339(),
+                "range": {"min":140.,"max":160.}
+            })
+        );
+
+        for broken in [
+            "UPDATE multical SET dhw_flow = 140 WHERE time='2026-11-29 23:41:10+00'",
+            "UPDATE multical SET dhw_volume_v1 = 140150 WHERE time >= '2026-11-29 23:41:10+00' AND time <= '2026-11-29 23:42:50+00'",
+            "DELETE FROM multical WHERE time BETWEEN '2026-11-29 23:38:50+00' AND '2026-11-29 23:39:10+00'",
+            "INSERT INTO ebusd_poll_text VALUES ('2026-11-30 07:55:20+00','Statuscode','Warm_Water_Compressor_active')",
+        ] {
+            pg.batch_execute("SAVEPOINT proof").await.unwrap();
+            pg.batch_execute(broken).await.unwrap();
+            assert!(archive().await.unwrap().is_none(), "{broken}");
+            pg.batch_execute("ROLLBACK TO proof; RELEASE proof").await.unwrap();
+        }
+        pg.batch_execute("SAVEPOINT archive_tail; DELETE FROM ebusd_poll_text WHERE time='2026-11-30 07:55:19+00'").await.unwrap();
+        assert!(archive_only(ChargeStatus::Unknown).await.unwrap().is_none());
+        assert!(bound().await.unwrap().is_some());
+        pg.batch_execute("ROLLBACK TO archive_tail; RELEASE archive_tail")
+            .await
+            .unwrap();
+        pg.batch_execute("SAVEPOINT archive_tail; DELETE FROM ebusd_poll WHERE field='HwcStorageTemp' AND time >= '2026-11-30 07:53:20+00'").await.unwrap();
+        assert!(archive_only(ChargeStatus::Unknown).await.unwrap().is_none());
+        pg.batch_execute("ROLLBACK TO archive_tail; RELEASE archive_tail")
+            .await
+            .unwrap();
+
+        for broken in [
+            "UPDATE ebusd_poll SET value=9562 WHERE field='YieldHwc' AND time='2026-11-30 07:50:29+00'",
+            "UPDATE multical SET dhw_volume_v1=30 WHERE time='2026-11-30 07:55:30+00'",
+        ] {
+            pg.batch_execute("SAVEPOINT continuity").await.unwrap();
+            pg.batch_execute(broken).await.unwrap();
+            assert!(bound().await.unwrap().is_none(), "{broken}");
+            pg.batch_execute("ROLLBACK TO continuity; RELEASE continuity").await.unwrap();
+        }
+        pg.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn pg_gap_reconciles_an_overnight_shower_without_a_live_point() {
+        let mut client = real_pg_client().await;
+        let pg = client.transaction().await.unwrap();
+        pg.batch_execute(
+            "CREATE TEMP TABLE multical (LIKE multical);
+             CREATE TEMP TABLE ebusd_poll_text (time timestamptz, field text, value text);
+             CREATE TEMP TABLE ebusd_poll (time timestamptz, field text, value float8);
+             INSERT INTO multical (time, dhw_volume_v1, dhw_t1, dhw_flow) VALUES
+               ('2026-11-30 00:27:40+00', 140140, 47.65, 0),
+               ('2026-11-30 07:55:30+00', 140190, 45.7, 360),
+               ('2026-11-30 07:55:40+00', 140200, 45.65, 360),
+               ('2026-11-30 07:55:50+00', 140200, 45.65, 0);
+             INSERT INTO ebusd_poll_text VALUES
+               ('2026-11-29 23:42:06+00', 'Statuscode', 'Warm_Water_Compressor_active');
+             INSERT INTO ebusd_poll_text
+               SELECT t, 'Statuscode', 'Heating_Compressor_active' FROM generate_series(
+               '2026-11-30 00:27:40+00'::timestamptz, '2026-11-30 07:55:50+00', '5 min') AS t;
+             INSERT INTO ebusd_poll
+               SELECT t, 'YieldHwc', 9561 FROM generate_series(
+               '2026-11-30 00:16:50+00'::timestamptz, '2026-11-30 07:55:50+00', '58 min') AS t;
+             INSERT INTO ebusd_poll
+               SELECT t, 'HwcStorageTemp', 45.5 FROM generate_series(
+               '2026-11-30 00:27:30+00'::timestamptz, '2026-11-30 07:55:50+00', '120 sec') AS t;
+             INSERT INTO ebusd_poll VALUES
+               ('2026-11-30 07:50:29+00', 'YieldHwc', 9561),
+               ('2026-11-30 07:55:00+00', 'HwcStorageTemp', 3.2342e-42);",
+        )
+        .await
+        .unwrap();
+        let (from, end, heat, full) = (
+            "2026-11-30T00:27:40Z".parse::<DateTime<Utc>>().unwrap(),
+            "2026-11-30T07:55:50Z".parse::<DateTime<Utc>>().unwrap(),
+            "2026-11-29T23:42:06Z".parse::<DateTime<Utc>>().unwrap(),
+            "2026-11-29T23:38:55Z".parse::<DateTime<Utc>>().unwrap(),
+        );
+        let state = test_app_state(dead_test_pg());
+        let anchor = {
+            let mut s = state.dhw_state.lock().await;
+            s.set_point(sample(from, 140140., 47.65), 219.6);
+            s.last_verified_full_at = Some(full);
+            remember_gap_anchor(&mut s, from, ChargeStatus::Idle, Some(StorageTemp(45.5)));
+            break_dhw_continuity(&mut s);
+            s.gap_anchor.unwrap()
+        };
+        let latest = dhw_gap::latest_meter(&pg).await.unwrap().unwrap();
+        let cfg = HubConfig::default().dhw;
+        let recover = || {
+            dhw_gap::recover_register_gap(
+                &pg,
+                anchor,
+                latest,
+                end,
+                ChargeStatus::Idle,
+                Some(StorageTemp(45.5)),
+                &cfg,
+            )
+        };
+        let estimate = recover().await.unwrap().unwrap();
+        {
+            let mut s = state.dhw_state.lock().await;
+            s.last_sample = Some(latest);
+            s.last_dhw_heating_at = last_observed_dhw_heating(&pg, end).await.unwrap();
+            s.quantity = Quantity::Gap(estimate);
+        }
+        let Json(view) = hot_water_snapshot(state.clone(), end).await;
+        assert!(view["remaining_litres"].is_null());
+        assert_eq!(
+            view["remaining_litres_range"],
+            serde_json::json!({"min": 149.6, "max": 169.6})
+        );
+        assert_eq!(view["last_dhw_heating_at"], heat.to_rfc3339());
+        assert_eq!(view["last_verified_full_at"], full.to_rfc3339());
+        let Json(stale) =
+            hot_water_snapshot(state.clone(), end + chrono::TimeDelta::seconds(61)).await;
+        assert!(stale["remaining_litres_range"].is_null());
+
+        pg.batch_execute(
+            "UPDATE ebusd_poll SET value = 9562 WHERE field='YieldHwc' AND time='2026-11-30 07:50:29+00'",
+        )
+        .await
+        .unwrap();
+        assert!(recover().await.unwrap().is_none());
+        {
+            let mut s = state.dhw_state.lock().await;
+            apply_dhw_sample(
+                &mut s,
+                &cfg,
+                Some(latest),
+                end,
+                ChargeStatus::Active,
+                Some(StorageTemp(45.5)),
+            );
+            assert!(s.gap_anchor.is_none() && matches!(s.quantity, Quantity::Unknown));
+        }
         pg.rollback().await.unwrap();
     }
 
@@ -5008,6 +5732,50 @@ gap_dissolved = 2.0
             .await
             .unwrap();
         assert_eq!(row.get::<_, f64>(0), 220.0);
+        pg.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn pg_tank_probes_return_latest_usable_source_timestamps_independently() {
+        let mut client = real_pg_client().await;
+        let pg = client.transaction().await.unwrap();
+        pg.batch_execute(
+            "CREATE TEMP TABLE multical (time timestamptz, dhw_t1 real);
+             CREATE TEMP TABLE ebusd_poll (time timestamptz, field text, value real);
+             INSERT INTO multical VALUES
+               (now() - interval '30 seconds', 45.25),
+               (now() - interval '10 seconds', NULL),
+               (now() - interval '5 seconds', 'NaN'),
+               (now() + interval '1 minute', 60);
+             INSERT INTO ebusd_poll VALUES
+               (now() - interval '2 hours', 'HwcStorageTemp', 38),
+               (now() - interval '40 seconds', 'HwcStorageTemp', 34.5),
+               (now() - interval '20 seconds', 'HwcStorageTemp', 3.2342e-42),
+               (now() - interval '10 seconds', 'HwcStorageTemp', 131077),
+               (now(), 'FlowTemp', 59);",
+        )
+        .await
+        .unwrap();
+        let now: DateTime<Utc> = pg.query_one("SELECT now()", &[]).await.unwrap().get(0);
+        for (probe, celsius, age) in [(TankProbe::Top, 45.25, 30), (TankProbe::Bottom, 34.5, 40)] {
+            let sample = latest_tank_temperature(&pg, probe).await.unwrap();
+            assert_eq!(sample.celsius, celsius);
+            assert_eq!(
+                sample.sample_at,
+                (now - chrono::TimeDelta::seconds(age)).to_rfc3339()
+            );
+        }
+        pg.execute(
+            "DELETE FROM ebusd_poll WHERE field='HwcStorageTemp' AND value=34.5",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(latest_tank_temperature(&pg, TankProbe::Bottom)
+            .await
+            .is_none());
+        assert!(latest_tank_temperature(&pg, TankProbe::Top).await.is_some());
         pg.rollback().await.unwrap();
     }
 

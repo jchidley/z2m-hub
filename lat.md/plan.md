@@ -1,6 +1,6 @@
 # Plan
 
-Open operational work for z2m-hub. Last data review: **2026-11-27 08:10 UTC**. Earlier reviews are in [[reviews]].
+Open operational work for z2m-hub. Last data review: **2026-11-27 08:10 UTC**. Earlier reviews are in [Reviews](reviews.md).
 
 ## Latest Data Review
 
@@ -70,19 +70,12 @@ A September row stored zero despite nearby valid readings. The new reader does n
 
 The configured full-charge estimate is **220 L** near a 45°C charge and 40°C outlet cutoff. This is a calibration, not a guaranteed cold-inlet minimum.
 
-The April 201 L database recommendation expired; earlier November starts used the then-configured 177 L fallback. The 21:35 deployment changed the configuration, not the recommendation table or the saved remaining litres. See [[dhw-capacity]] for the draw evidence and the outstanding cold-inlet comparison.
-
-### Open: Bound Remaining Litres After an Unobserved Gap
-
-The deployed restart path preserves absolute litres across a calibration change. It does not yet decide whether that estimate is trustworthy across an outage.
-
-Use [[dhw#Restart gap requirement]] for the proposed range-or-unknown rule and the short- and long-gap examples.
+The April 201 L database recommendation expired; earlier November starts used the then-configured 177 L fallback. The 21:35 deployment changed the configuration, not the recommendation table or the saved remaining litres. See [Usable cylinder capacity](dhw-capacity.md) for the draw evidence and the outstanding cold-inlet comparison.
 
 ### Open: Close DHW and hand-back audit regressions
 
-Close reproduced DHW range/cap and heating hand-back reporting gaps with boundary-level regressions; these are unverified runtime fixes, not deployed changes.
+Close remaining DHW cap and heating hand-back reporting gaps with boundary-level regressions; these are open runtime fixes, not deployed changes.
 
-- In the live restart-range poll, enforce the outlet-temperature rule on every observed row; an intermediate 38°C row currently leaves a later 45°C endpoint able to preserve a 147–157 L range. Assert the live API range, not only display text.
 - Preserve the lower-probe thermal cap across intermediate meter rows; a probe-cap condition can currently be lost before the final row. Add a multi-row regression at the cap boundary.
 - Treat incomplete heating hand-back receipts as unconfirmed, not verified; cover bare success, wrong action, complete receipt, and controller-reported failure in the browser. On ambiguity, read status without resending an actuator command.
 - Decide and test intended low-flow cold-delivery behaviour before changing thermal caps; current warm-inlet calibration does not guarantee cold-inlet delivery.

@@ -8,22 +8,21 @@ z2m-hub runs on the LAN as a Raspberry Pi service and depends on neighbouring ho
 
 ## Hosts and roles
 
-The deployed system spans a few fixed LAN nodes with clear ownership boundaries.
+The deployed system uses these LAN hostnames. The router provides local DNS and DHCP under the `chidley.home` domain.
 
-- `pi5data` (`10.0.1.230`) runs z2m-hub (systemd service), plus Docker containers: TimescaleDB (`timescale/timescaledb:latest-pg17`), Grafana, Mosquitto, and ebusd
-- `emonpi` (`10.0.1.117`) runs Zigbee2MQTT and the Zigbee coordinator
-- `emondhw` (`10.0.1.46`) publishes Multical DHW heat-meter data
-- the router provides local DNS and DHCP under the `chidley.home` domain
+- `pi5data.chidley.home` runs z2m-hub (systemd service), plus Docker containers: TimescaleDB (`timescale/timescaledb:latest-pg17`), Grafana, Mosquitto, and ebusd
+- `emonpi.chidley.home` runs Zigbee2MQTT and the Zigbee coordinator
+- `emondhw.chidley.home` publishes Multical DHW heat-meter data
 
-PostgreSQL/TimescaleDB is the hub’s database. The April shutdown retired the legacy InfluxDB path, not TimescaleDB; see [[tsdb-migration]].
+PostgreSQL/TimescaleDB is the hub’s database. The April shutdown retired the legacy InfluxDB path, not TimescaleDB; see [TSDB migration](tsdb-migration.md).
 
-The dashboard is intended to be reached as `http://10.0.1.230:3030` because some Android clients do not append the LAN search domain reliably.
+Open [the dashboard](http://pi5data.chidley.home:3030/) on the household LAN. Use the full hostname because some Android clients do not append the LAN search domain reliably.
 
 ## Config ownership
 
 Runtime configuration is intentionally small and split between code constants and one TOML file.
 
-`/etc/z2m-hub.toml` is loaded at startup with built-in defaults as fallback. That file carries DHW model parameters and a `[database]` section for the PostgreSQL connection (host, port, dbname, user). The PostgreSQL host and port are configurable. The Zigbee and heating-service URLs, eBUS address, dashboard port, light lists and motion thresholds are code constants.
+`/etc/z2m-hub.toml` is loaded at startup with built-in defaults as fallback. That file carries DHW model parameters and a `[database]` section for the PostgreSQL connection (host, port, dbname, user). The PostgreSQL host defaults to `pi5data.chidley.home` on port 5432; explicit settings in the installed TOML override these defaults. The Zigbee and heating-service URLs, eBUS address, dashboard port, light lists and motion thresholds are code constants.
 
 ## Secret management
 
@@ -39,7 +38,7 @@ Many field devices already publish to Pi-side services over MQTT, so stronger se
 
 For z2m-hub specifically, the PostgreSQL password is the only runtime secret the service needs.
 
-Password resolution order in [[src/main.rs#DatabaseConfig]]:
+Password resolution order in [`DatabaseConfig`](../src/main.rs):
 
 1. **systemd credential** — `$CREDENTIALS_DIRECTORY/pgpassword`, decrypted at runtime by systemd from the encrypted blob at `/etc/z2m-hub/pgpassword.encrypted`. This is the production path.
 2. **`PGPASSWORD` environment variable** — fallback for trusted development use.
@@ -69,7 +68,7 @@ The project is cross-compiled on x86_64 and deployed as a single ARM64 binary.
 
 Build from the checkout root with `cargo build --release --target aarch64-unknown-linux-gnu`. The installed binary is `/usr/local/bin/z2m-hub`; replacing it does not install TOML, credentials or a service unit.
 
-For an authorized release, stage and verify the ARM64 binary and preserve the prior binary first. **Immediately before restart**, independently read the compressor status, pump state and DHW mode. If DHW is charging, a read fails, or the signals disagree, leave the running service alone. After restart, verify the running binary, service and dashboard. See [[reviews#Metered draw release check: 2026-11-29]] for a dated example.
+For an authorized release, stage and verify the ARM64 binary and preserve the prior binary first. **Immediately before restart**, independently read the compressor status, pump state and DHW mode. If DHW is charging, a read fails, or the signals disagree, leave the running service alone. After restart, verify the running binary, service and dashboard. See [Metered draw release check: 2026-11-29](reviews.md#metered-draw-release-check-2026-11-29) for a dated example.
 
 ## Reference submodule
 

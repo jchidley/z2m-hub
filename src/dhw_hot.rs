@@ -1,4 +1,8 @@
-use crate::{dhw_draw::Balance, dhw_gap::MeterSample, plausible_water_temp, DhwConfig};
+use crate::{
+    dhw_draw::Balance,
+    dhw_gap::{GapAnchor, MeterSample},
+    plausible_water_temp, DhwConfig,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio_postgres::GenericClient;
 
@@ -44,7 +48,11 @@ struct CompressorEpisode {
     last: DateTime<Utc>,
 }
 
-fn completed_charge(status: &[Status], end: DateTime<Utc>) -> Option<CompressorEpisode> {
+fn charge_episode(
+    status: &[Status],
+    end: DateTime<Utc>,
+    require_dense_tail: bool,
+) -> Option<(CompressorEpisode, DateTime<Utc>)> {
     let last_heat = status.iter().rposition(|(_, value)| {
         value
             .as_deref()
@@ -55,25 +63,28 @@ fn completed_charge(status: &[Status], end: DateTime<Utc>) -> Option<CompressorE
         return None;
     }
     let mut previous = *last_active;
-    let mut ended = false;
+    let mut first_idle = None;
     for (at, value) in &status[last_heat + 1..] {
         let Some(value) = value.as_deref() else {
             continue;
         };
         let idle = non_dhw(value);
-        if value == OVERRUN && ended {
+        if value == OVERRUN && first_idle.is_some() {
             return None;
         }
-        if !idle && value != OVERRUN {
+        if (!require_dense_tail && first_idle.is_some()) || (!idle && value != OVERRUN) {
             continue;
         }
         if *at <= previous || *at - previous > STATUS_GAP {
             return None;
         }
         previous = *at;
-        ended = idle;
+        if idle {
+            first_idle.get_or_insert(*at);
+        }
     }
-    if !ended || end - previous > STATUS_GAP {
+    let idle_at = first_idle?;
+    if require_dense_tail && end - previous > STATUS_GAP {
         return None;
     }
     let mut first = *last_active;
@@ -87,21 +98,27 @@ fn completed_charge(status: &[Status], end: DateTime<Utc>) -> Option<CompressorE
             _ => (),
         }
     }
-    Some(CompressorEpisode {
-        first,
-        last: *last_active,
-    })
+    Some((
+        CompressorEpisode {
+            first,
+            last: *last_active,
+        },
+        idle_at,
+    ))
+}
+
+fn completed_charge(status: &[Status], end: DateTime<Utc>) -> Option<CompressorEpisode> {
+    charge_episode(status, end, true).map(|(episode, _)| episode)
 }
 
 fn valid_lower(value: Option<f64>) -> Option<f64> {
     value.filter(|v| plausible_water_temp(*v))
 }
 
-fn confirmed_lower(
+fn hot_crossing(
     episode: CompressorEpisode,
     lower: &[Lower],
-    end: DateTime<Utc>,
-) -> Option<(DateTime<Utc>, f64)> {
+) -> Option<((DateTime<Utc>, f64), usize)> {
     let i = lower.iter().position(|&(at, value)| {
         at >= episode.first && valid_lower(value).is_some_and(|v| v >= FULL_LOWER_C)
     })?;
@@ -118,8 +135,17 @@ fn confirmed_lower(
     {
         return None;
     }
-    let mut previous = confirmed;
-    for &(time, temp) in &lower[i + 2..] {
+    Some(((at, value?), i + 1))
+}
+
+fn confirmed_lower(
+    episode: CompressorEpisode,
+    lower: &[Lower],
+    end: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, f64)> {
+    let (anchor, i) = hot_crossing(episode, lower)?;
+    let mut previous = lower[i].0;
+    for &(time, temp) in &lower[i + 1..] {
         if valid_lower(temp).is_none() {
             continue;
         }
@@ -128,23 +154,10 @@ fn confirmed_lower(
         }
         previous = time;
     }
-    (end - previous <= LOWER_GAP).then_some((at, value?))
+    (end - previous <= LOWER_GAP).then_some(anchor)
 }
 
-fn replay(
-    (at, lower_c): (DateTime<Utc>, f64),
-    lower: &[Lower],
-    meter: &[MeterSample],
-    checkpoints: &[(DateTime<Utc>, f64, i32)],
-    end: MeterSample,
-    cfg: &DhwConfig,
-    capacity: f64,
-) -> Option<(Reference, Balance)> {
-    end.inputs()?;
-    let last = meter.last()?;
-    if last.time != end.time || last.inputs()? != end.inputs()? {
-        return None;
-    }
+fn meter_at_reference(meter: &[MeterSample], at: DateTime<Utc>) -> Option<usize> {
     let i = meter
         .partition_point(|sample| sample.time <= at)
         .checked_sub(1)?;
@@ -164,6 +177,61 @@ fn replay(
             return None;
         }
     }
+    Some(i)
+}
+
+// The full amount belongs at the crossing. Move that same register to the
+// first proved non-DHW sample only if no draw or meter gap intervened.
+fn archived_full_anchor(
+    crossing: DateTime<Utc>,
+    through: DateTime<Utc>,
+    lower: &[Lower],
+    meter: &[MeterSample],
+    capacity: f64,
+) -> Option<GapAnchor> {
+    let i = meter_at_reference(meter, crossing)?;
+    let origin = meter[i].inputs()?.0;
+    let mut previous = None;
+    let mut rows = meter[i..].iter().peekable();
+    while let Some(&sample) = rows.next() {
+        let (register, outlet, flow) = sample.inputs()?;
+        if register != origin
+            || outlet < HOT_OUTLET_C
+            || flow != 0.
+            || previous.is_some_and(|p: MeterSample| sample.time <= p.time || !sample.follows(p))
+            || rows.peek().is_some_and(|p| p.time == sample.time)
+        {
+            return None;
+        }
+        if sample.time >= through {
+            let &(at, temp) = lower.iter().rev().find(|(at, _)| *at <= sample.time)?;
+            let temp = valid_lower(temp)?;
+            return (sample.time - at <= LOWER_CADENCE && temp >= FULL_LOWER_C)
+                .then(|| GapAnchor::new(sample, capacity, temp))
+                .flatten();
+        }
+        previous = Some(sample);
+    }
+    None
+}
+
+fn replay(
+    (at, lower_c): (DateTime<Utc>, f64),
+    lower: &[Lower],
+    meter: &[MeterSample],
+    checkpoints: &[(DateTime<Utc>, f64, i32)],
+    end: MeterSample,
+    cfg: &DhwConfig,
+    capacity: f64,
+) -> Option<(Reference, Balance)> {
+    end.inputs()?;
+    let last = meter.last()?;
+    if last.time != end.time || last.inputs()? != end.inputs()? {
+        return None;
+    }
+    let i = meter_at_reference(meter, at)?;
+    let start = meter[i];
+    let (volume, t1, _) = start.inputs()?;
     let reference = Reference {
         at,
         volume,
@@ -234,12 +302,18 @@ fn apply_checkpoint(
     }
 }
 
+pub(super) struct RecoveredCharge {
+    pub full_at: DateTime<Utc>,
+    pub point: Option<(Reference, Balance)>,
+    pub register_anchor: Option<GapAnchor>,
+}
+
 pub(super) async fn recover(
     pg: &(impl GenericClient + Sync),
     end: MeterSample,
     cfg: &DhwConfig,
     capacity: f64,
-) -> Result<Option<(Reference, Balance)>, tokio_postgres::Error> {
+) -> Result<Option<RecoveredCharge>, tokio_postgres::Error> {
     if end.inputs().is_none() {
         return Ok(None);
     }
@@ -254,7 +328,7 @@ pub(super) async fn recover(
         .iter()
         .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
         .collect::<Result<Vec<Status>, tokio_postgres::Error>>()?;
-    let Some(episode) = completed_charge(&status, end.time) else {
+    let Some((episode, idle_at)) = charge_episode(&status, end.time, false) else {
         return Ok(None);
     };
     let lower_since = (episode.first - LOWER_CADENCE).max(since);
@@ -268,42 +342,52 @@ pub(super) async fn recover(
         .iter()
         .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
         .collect::<Result<Vec<Lower>, tokio_postgres::Error>>()?;
-    let Some(anchor) = confirmed_lower(episode, &lower, end.time) else {
+    let Some((crossing, confirmed)) = hot_crossing(episode, &lower) else {
         return Ok(None);
     };
-    let from = (anchor.0 - METER_CADENCE).max(since);
-    let meter_args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&from, &end.time];
-    let checkpoint_args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&anchor.0, &end.time];
-    let (meter, checkpoints) = tokio::try_join!(
-        pg.query(
+    let proved_at = idle_at.max(lower[confirmed].0);
+    let from = (crossing.0 - METER_CADENCE).max(since);
+    let dense = completed_charge(&status, end.time).is_some()
+        && confirmed_lower(episode, &lower, end.time).is_some();
+    let until = if dense {
+        end.time
+    } else {
+        (proved_at + METER_CADENCE).min(end.time)
+    };
+    let meter = pg
+        .query(
             "SELECT time, dhw_volume_v1::float8, dhw_t1::float8, dhw_flow::float8 FROM multical
              WHERE time BETWEEN $1 AND $2 ORDER BY time",
-            meter_args,
-        ),
-        pg.query(
-            "SELECT time, remaining_litres, model_version FROM dhw
-             WHERE time > $1 AND time <= $2 AND model_version IN (2,3,4)
-             AND remaining_litres IS NOT NULL ORDER BY time",
-            checkpoint_args,
-        ),
-    )?;
-    let meter = meter
+            &[&from, &until],
+        )
+        .await?
         .iter()
         .map(MeterSample::decode)
         .collect::<Result<Vec<_>, _>>()?;
-    let checkpoints = checkpoints
-        .iter()
-        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
-        .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
-    Ok(replay(
-        anchor,
-        &lower,
-        &meter,
-        &checkpoints,
-        end,
-        cfg,
-        capacity,
-    ))
+    let register_anchor = archived_full_anchor(crossing.0, proved_at, &lower, &meter, capacity);
+    let point = if dense {
+        let checkpoints = pg
+            .query(
+                "SELECT time, remaining_litres, model_version FROM dhw
+                 WHERE time > $1 AND time <= $2 AND model_version IN (2,3,4)
+                 AND remaining_litres IS NOT NULL ORDER BY time",
+                &[&crossing.0, &end.time],
+            )
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+            .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
+        replay(crossing, &lower, &meter, &checkpoints, end, cfg, capacity)
+    } else {
+        None
+    };
+    Ok(
+        (point.is_some() || register_anchor.is_some()).then_some(RecoveredCharge {
+            full_at: proved_at,
+            point,
+            register_anchor,
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -581,7 +665,12 @@ mod tests {
 
         let cfg = crate::HubConfig::default().dhw;
         let end = crate::dhw_gap::latest_meter(&pg).await.unwrap().unwrap();
-        let (r, balance) = recover(&pg, end, &cfg, CAPACITY).await.unwrap().unwrap();
+        let (r, balance) = recover(&pg, end, &cfg, CAPACITY)
+            .await
+            .unwrap()
+            .unwrap()
+            .point
+            .unwrap();
         assert_eq!(r.at.to_rfc3339(), "2026-11-29T13:44:29+00:00");
         close(r.volume, 140050.0030517578);
         close(r.t1, 46.32);
@@ -591,7 +680,12 @@ mod tests {
         pg.batch_execute("INSERT INTO dhw VALUES ('2026-11-29 19:00:00+00',20,3);")
             .await
             .unwrap();
-        let (same, capped) = recover(&pg, end, &cfg, CAPACITY).await.unwrap().unwrap();
+        let (same, capped) = recover(&pg, end, &cfg, CAPACITY)
+            .await
+            .unwrap()
+            .unwrap()
+            .point
+            .unwrap();
         assert_eq!(same.at, r.at);
         close(capped.litres(), 20. - (3506. + 116.) / 360.);
         pg.batch_execute(

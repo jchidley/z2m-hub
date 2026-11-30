@@ -1,6 +1,44 @@
 # Reviews
 
-Dated release checks and superseded production data reviews live here. Their results apply to the builds and observation windows named, not to the current plant. [[plan]] owns the operational queue and latest aggregate review.
+Dated release checks and superseded production data reviews live here. Their results apply to the builds and observation windows named, not to the current plant. [Plan](plan.md) owns the operational queue and latest aggregate review.
+
+## Compact hot-water card release check: 2026-11-30
+
+The final guarded restart at 09:36:06 UTC installed the compact card. A live 320 px browser showed **up to 148 L** and **under 1 min ago** on one line, Top 45.2°C and Bottom 34.0°C together, and compact heat and verified-full history. The card height was 150 px with no horizontal overflow. A local 320 px replay also checked the older-probe and active-circuit cases.
+
+The running binary matched the staged checksum. The installed TOML and 220 L capacity calibration were unchanged. Verified pre-layout rollback binary: `/var/backups/z2m-hub/20261130T093410Z-dhw-compact.KNDshh6j/z2m-hub`.
+
+At 09:40:01 UTC a follow-up layout release moved the estimate age below the paired tank temperatures. A live 320 px browser verified the order and no horizontal overflow. The pre-change binary is at `/var/backups/z2m-hub/20261130T093941Z-dhw-age-below.BJ2jTVMr/z2m-hub`.
+
+## Independent tank temperature release check: 2026-11-30
+
+The guarded restart at 09:21:33 UTC installed the dashboard with independent tank probe reads and relative ages. A live browser showed top 45.3°C and bottom 34.5°C, each under a minute old, while the inactive DHW circuit line remained hidden. The live probe requests each took about 30 ms from the release workstation. The volume tracker recovered its up-to-148 L estimate on a subsequent history check after startup.
+
+The running ARM64 binary matched the staged checksum; installed configuration and 220 L calibration were unchanged. Verified rollback binary: `/var/backups/z2m-hub/20261130T092132Z-dhw-tank-age.jjVXrpE5/z2m-hub`.
+
+## Dated DHW dashboard release check: 2026-11-30
+
+At 09:08:12 UTC the hub restarted with a dashboard that keeps **Last estimate** visible with its original timestamp. A missing update no longer blanks the amount.
+
+At 320 px the live page showed up to 148 L. With a simulated NULL response and a failed fetch in the isolated browser, the displayed amount and timestamp both stayed unchanged. Seven live API checks over 80 seconds showed the range and an advancing sample timestamp, including checks when one or both direct eBUS readings were unavailable. The API still distinguishes a current estimate from a historical one.
+
+The guarded restart confirmed space heating, pump on and DHW mode auto. The running binary hash matched, and the installed configuration and 220 L calibration were unchanged. Verified rollback binary: `/var/backups/z2m-hub/20261130T090755Z-dhw-dated-estimate.ztZx8T0B/z2m-hub`.
+
+## DHW register restart recovery release check: 2026-11-30
+
+At 08:57:27 UTC the hub restarted and rebuilt a current **up to 148 L** estimate from the independently verified archived charge and single cumulative meter. The earlier display checkpoint was not used.
+
+The actual overnight replay and the live browser both showed the same upper estimate. The live API reported the archived non-DHW hand-off at 23:42:39 UTC as last verified full. An out-of-date meter sample can still temporarily hide the estimate; a fresh sample restored the range without a charge. See [register recovery](dhw.md#register-recovery-after-a-telemetry-gap).
+
+Restart checks confirmed space-heating compressor, pump on and automatic DHW mode. The verified ARM64 binary matched the running process. Installed TOML and 220 L calibration were unchanged. Verified rollback binary: `/var/backups/z2m-hub/20261130T085726Z-dhw-register-restart.f2Vuqdxl/z2m-hub`.
+
+## DHW estimate release check: 2026-11-30
+
+The recovery and dashboard update went live at 08:42:55 UTC. The live dashboard distinguished an unavailable current estimate from its eight-hour-old 220 L checkpoint and showed both tank temperatures independently.
+
+The first guard did not restart because the live pump query timed out. The second guard confirmed space-heating compressor, pump on and DHW mode auto. The ARM64 checksum matched the running executable; the service was active and the installed TOML was unchanged. The live API retained the 220 L calibration and reported the last observed DHW heat separately from an unavailable verified-full time. See [the overnight replay](dhw.md#november-30-overnight-replay) for the conditional 148 L upper estimate; it was not used as a live startup reading.
+
+Verified rollback binary: `/var/backups/z2m-hub/20261130T084240Z-dhw-estimate.GeKf5Kf2/z2m-hub`.
 
 ## Metered draw release check: 2026-11-29
 

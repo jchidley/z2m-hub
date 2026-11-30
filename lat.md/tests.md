@@ -4,6 +4,8 @@ This file records durable test specifications for the highest-value DHW and moti
 
 Each leaf section lists its compiled Rust test names on a `Tests:` line, in backticks separated by commas. Find names with `cargo test --locked -- --list`. The default suite checks that each name exists, including ignored database tests; this does not prove every assertion in the specification.
 
+For the embedded hot-water presentation regression, run `node tests/dhw-dashboard.mjs` from the repository root. It exercises the actual JavaScript with mocked responses, including bounds, zero, history, expiry and reload.
+
 The regular suite must not contact household actuators. eBUS and heating HTTP fixtures bind ephemeral loopback ports and pass those endpoints to the code under test. Connection-refusal tests reserve a loopback port without listening; they never assume a service port is free.
 
 ## DHW no crossover
@@ -496,13 +498,13 @@ These specs cover the startup fallback contract for `/etc/z2m-hub.toml` and the 
 
 ### Missing config file falls back to built in defaults
 
-When the TOML file is absent, config loading must return the built-in DHW defaults rather than failing startup.
+When the TOML file is absent, config loading must return the built-in DHW defaults and PostgreSQL DNS hostname rather than failing startup.
 
 Tests: `tests::missing_config_file_falls_back_to_built_in_defaults`
 
 ### Partial config uses serde defaults for sane bounds
 
-When the TOML file sets only the required DHW fields, omitted sane-bound fields must still pick up their serde default values.
+When the TOML file sets only the required DHW fields, use the serde defaults for the sane bounds and the default PostgreSQL DNS hostname.
 
 Tests: `tests::partial_config_uses_serde_defaults_for_sane_bounds`
 
@@ -572,6 +574,12 @@ The DHW status snapshot must still report charging when `HwcSFMode` is `load` ev
 
 Tests: `tests::pump_off_does_not_indicate_a_charge`
 
+### Tank temperatures and heating-circuit readings are independent
+
+The two tank endpoints return each probe’s own source timestamp without connecting to eBUS. The dashboard’s circuit endpoint sends only the two commands needed for Boost and DHW circuit status. The dashboard JavaScript test also covers a stalled circuit or bottom request, old or missing probe readings, relative age at minute, hour and day boundaries, and showing a probe-specific age only when that probe reaches two minutes.
+
+Tests: `tests::tank_temperature_http_reads_each_probe_without_ebus`, `tests::dhw_circuit_reads_only_charge_mode_and_circuit_status`
+
 ### Unavailable circuit temperatures are not zero
 
 Missing or invalid flow and return readings are null independently. The phone shows the circuit line only when Status01 confirms the pump is in DHW mode, not for a load request alone.
@@ -602,6 +610,22 @@ Tests: `tests::ebusd_command_sends_one_newline_terminated_request_and_trims_the_
 
 Tests: `tests::ebusd_command_closes_the_write_side_before_waiting_for_the_reply`
 
+## Live DHW gap recovery
+
+Register-based recovery keeps an estimate separate from a continuously observed point and never turns history from the phone into model input.
+
+### A single cumulative delta bounds the missing flow
+
+An overnight telemetry gap and a subsequent shower reduce the dated estimate using a single register delta and one 10 L quantization allowance. Applying a temperature cap must still account for later use.
+
+Tests: `dhw_gap::tests::gap_bounds_overnight_and_shower_from_the_single_register_delta`
+
+### Conflicting heat or meter evidence rules out gap recovery
+
+Reject missing or changed heat-yield evidence, observed reheat, a materially warming lower probe, a conflicting anchor, a register reversal and an intervening cold outlet reading.
+
+Tests: `dhw_gap::tests::gap_refuses_reheat_unproven_history_and_contradictory_meter_rows`
+
 ## Real PostgreSQL integration
 
 Run these ignored tests against a disposable TimescaleDB on loopback, never against the service database.
@@ -622,13 +646,31 @@ An older numeric register does not stand in for a newest NULL. A measured zero w
 
 Tests: `tests::pg_meter_null_zero_and_conversion_failure`
 
+### Live gap recovery reports a range and independent charge dates
+
+Replay the overnight/shower pattern through real SQL and the API view, including slow yield polling and one invalid lower value. The result is a range, not a point, and disappears when stale; changed yield or live DHW heating makes it unavailable. Independent heating and verified-full dates remain distinct.
+
+Tests: `tests::pg_gap_reconciles_an_overnight_shower_without_a_live_point`
+
+### Restart folds the cumulative register forward from a verified archived charge
+
+An old NULL checkpoint, missing intermediate flow, and meter and status gaps prevent a point but not a register-based range. A later pulse reduces the range once despite a brief live eBUS miss. Fresh archived heat observations also support a range when live eBUS misses; stale archive evidence or active live DHW does not. A 40-second-old register is still usable as a range, not as a point. Stale endpoints, a draw or a hole in the full-charge proof, incomplete later heating, changed heat yield or observed register reversal cannot support the range.
+
+Tests: `tests::pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter`
+
 ### Dated restart gap replays
 
 November 28 yields a 147–157 L range. June 19 yields unknown until a newly tracked charge completes after crossover.
 
-The November fixture tests missing history, measured advance, reset, reheat, cooling and NULL invalidation separately. The June fixture verifies the 100 L advance does not become a point and the new charge writes 220 L.
+The November fixture tests missing history, measured advance, reset, reheat, cooling and NULL invalidation separately. An intervening cold sample also clears the live restart range even if the outlet warms again by the final row. The June fixture verifies the 100 L advance does not become a point and the new charge writes 220 L.
 
 Tests: `tests::pg_november_restart_supports_a_range_but_never_a_point`, `tests::pg_june_restart_stays_unknown_until_a_new_verified_full_charge`
+
+### Tank display skips invalid samples and keeps each probe’s time
+
+The top and bottom SQL queries find the newest usable observation no more than one hour old, including when newer rows are NULL, nonfinite, bogus, future-dated or for another field. A missing bottom reading does not remove the top reading.
+
+Tests: `tests::pg_tank_probes_return_latest_usable_source_timestamps_independently`
 
 ### Latest hot outlet temperature must be usable
 

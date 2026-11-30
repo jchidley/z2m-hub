@@ -34,7 +34,7 @@ The UI is tuned for an iPhone SE-sized viewport and polls the local API for stat
 
 Credentials must never be stored in TOML config files, command-line arguments, or checked-in source.
 
-For Pi/Linux services, the supported long-lived secret path is systemd encrypted credentials via `systemd-creds encrypt` and `LoadCredentialEncrypted=`. For trusted dev/test-machine use only, one-shot environment injection from `ak` is allowed. `LoadCredential=` from plaintext files is not allowed. This prevents accidental commits, world-readable files on disk, and secrets leaking into process listings. See [[infrastructure#Secret management]] for the implementation.
+For Pi/Linux services, the supported long-lived secret path is systemd encrypted credentials via `systemd-creds encrypt` and `LoadCredentialEncrypted=`. For trusted dev/test-machine use only, one-shot environment injection from `ak` is allowed. `LoadCredential=` from plaintext files is not allowed. This prevents accidental commits, world-readable files on disk, and secrets leaking into process listings. See [Secret management](infrastructure.md#secret-management) for the implementation.
 
 ## Timestamp semantics
 
