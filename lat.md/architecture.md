@@ -42,7 +42,7 @@ The design assumes low enough contention that coarse mutexes are acceptable.
 
 HTTP routes and the mobile UI are served directly from the same process that owns automation state.
 
-The root page is an embedded HTML string and the API surface includes hot-water state, DHW boost, lighting control, and a heating proxy. The single-page dashboard needs no separate frontend build or static asset pipeline.
+The root page is an embedded HTML string and the API surface includes hot-water state, DHW boost, lighting control, and a heating proxy. The single-page dashboard needs no separate frontend build or static asset pipeline. The draw history endpoint reads the existing meter and compressor archives independently of the remaining-litre model and cannot change heating settings or the estimator.
 
 ### Zigbee command path
 

@@ -13,8 +13,8 @@ const LOWER_CADENCE: TimeDelta = TimeDelta::seconds(60);
 const METER_CADENCE: TimeDelta = TimeDelta::seconds(25);
 const LOWER_GAP: TimeDelta = TimeDelta::seconds(150);
 const STATUS_GAP: TimeDelta = TimeDelta::seconds(150);
-const COMPRESSOR: &str = "Warm_Water_Compressor_active";
-const OVERRUN: &str = "Warm_Water_Overrun";
+pub(super) const COMPRESSOR: &str = "Warm_Water_Compressor_active";
+pub(super) const OVERRUN: &str = "Warm_Water_Overrun";
 const LEGACY_REGISTER_STEP: f64 = 10.02;
 
 type Lower = (DateTime<Utc>, Option<f64>);
@@ -28,7 +28,7 @@ pub(super) struct Reference {
     pub lower: f64,
 }
 
-fn non_dhw(value: &str) -> bool {
+pub(super) fn non_dhw(value: &str) -> bool {
     matches!(
         value,
         "Standby"

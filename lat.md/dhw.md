@@ -58,6 +58,12 @@ Integrate each valid ending flow over its actual source interval (`L/h × second
 
 During an active draw (> `draw_flow_min`), a lower-probe drop beyond `hwc_crash_threshold` caps remaining at `vol_above_hwc`; an outlet drop >0.5°C caps at 20 L, and >1.5°C or sustained draw below the 40°C outlet cutoff sets zero. Caps apply without waiting for a register step. Debit further use **from the capped amount**. A cold idle outlet alone is not proof of draw.
 
+## Dashboard draw history
+
+The history is a read-only view of the Multical flow and inlet T2 archive, not an input to the remaining-volume model. It shows complete recorded draws since the latest observed DHW compressor run with a recognized non-DHW hand-off, newest first. Draws require adjacent zero-flow bounds and no interval longer than 25 seconds. Integration uses actual intervals and does not add the cumulative register. Missing intervals, open or unbounded draws, or unknown heat coverage can leave the list incomplete; no amount or clock time is invented for a gap. The clock time is the first positive sample and the volume is approximate cylinder-side hot water, not mixed shower water.
+
+**Likely shower** requires a complete draw of at least 10 L, steady cylinder-side flow around 5–8.5 L/min, and at least 45 seconds of inlet warmth consistent with heat recovery: T2 at least 20°C and 4°C above the early in-flow baseline. The initial inlet dip is optional. A shower that starts warm or ends quickly can go unlabeled, and bathroom sinks also share heat recovery. The label is not a fixture identification or a guaranteed minimum detectable shower. Other draws are unlabeled. The last likely shower can predate the current heat boundary; the archive search is bounded to seven days.
+
 ## Standby decay
 
 The model cools the effective top temperature over time without deleting litres from the tank.

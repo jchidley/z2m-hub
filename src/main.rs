@@ -1,6 +1,7 @@
 mod dhw_draw;
 use dhw_draw::Balance;
 mod dhw_gap;
+mod dhw_history;
 mod dhw_hot;
 
 use chrono::{DateTime, Utc};
@@ -429,6 +430,13 @@ async fn main() {
     let app = axum::Router::new()
         .route("/", get(page_home))
         .route("/api/hot-water", get(api_hot_water))
+        .route(
+            "/api/dhw/draws",
+            get({
+                let pg = pg.clone();
+                move || async move { api_dhw_draws(&pg).await }
+            }),
+        )
         .route("/api/lights/{name}/on", axum::routing::post(api_light_on))
         .route("/api/lights/{name}/off", axum::routing::post(api_light_off))
         .route(
@@ -775,6 +783,40 @@ async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value
     }))
 }
 
+async fn api_dhw_draws(pg: &ReconnectingPg) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    use axum::http::StatusCode;
+
+    let result = tokio::time::timeout(IO_TIMEOUT, async {
+        let client = pg.connect().await?;
+        dhw_history::read(&client, Utc::now()).await
+    })
+    .await;
+    match result {
+        Ok(Ok(history)) => (
+            StatusCode::OK,
+            Json(
+                serde_json::json!({"ok": true, "last_likely_shower": history.last_likely_shower,
+                "draws": history.draws, "observed_litres": history.observed_litres,
+                "history_incomplete": history.history_incomplete, "heat_at": history.heat_at.map(|t| t.to_rfc3339())}),
+            ),
+        ),
+        Err(_) => {
+            warn!("DHW draw history timed out");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"ok": false})),
+            )
+        }
+        Ok(Err(err)) => {
+            warn!("DHW draw history unavailable: {err}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"ok": false})),
+            )
+        }
+    }
+}
+
 async fn page_home() -> Html<&'static str> {
     Html(HOME_PAGE)
 }
@@ -786,183 +828,77 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Home</title>
 <style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    background: #1a1a2e;
-    color: #eee;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    min-height: 100vh;
-    padding: 12px;
-  }
-  .section {
-    width: 100%;
-    max-width: 400px;
-    margin-bottom: 20px;
-  }
-  .section h2 {
-    font-size: 13px;
-    color: #666;
-    text-transform: uppercase;
-    letter-spacing: 1px;
-    margin-bottom: 10px;
-  }
-
-  .litres { font-size: clamp(28px, 8.75vw, 36px); font-weight: 700; line-height: 1.1; }
-  .dhw-age, .history-line { color: #aaa; font-size: 12px; }
-  .estimate-age:not([hidden]) { display: block; margin-top: 2px; }
-  .estimate-empty { color: #bbb; font-size: 18px; font-weight: 600; }
-  .water-temps { margin-top: 4px; color: #bbb; font-size: 15px; }
-  .tank-temps, .history-line { display: flex; flex-wrap: wrap; gap: 2px 12px; }
-  .tank-temps > span, .history-line > span { white-space: nowrap; }
-  .history-line { margin-top: 5px; }
-
-  .light-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    background: #222;
-    border-radius: 12px;
-    padding: 12px 14px;
-    margin-bottom: 6px;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    user-select: none;
-    transition: background 0.2s;
-  }
-  .light-row:active { background: #333; }
-  .light-name {
-    font-size: 16px;
-    font-weight: 600;
-    text-transform: capitalize;
-  }
-  .toggle {
-    width: 46px;
-    height: 26px;
-    border-radius: 13px;
-    background: #444;
-    position: relative;
-    transition: background 0.3s;
-    flex-shrink: 0;
-  }
-  .toggle.on { background: #f0c040; }
-  .toggle::after {
-    content: '';
-    position: absolute;
-    top: 3px;
-    left: 3px;
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    background: #fff;
-    transition: transform 0.3s;
-  }
-  .toggle.on::after { transform: translateX(20px); }
-
-  .boost-btn {
-    margin-top: 10px;
-    width: 100%;
-    border: none;
-    border-radius: 12px;
-    padding: 12px;
-    font-size: 16px;
-    font-weight: 600;
-    cursor: pointer;
-    background: #222;
-    color: #ff6633;
-    transition: background 0.2s;
-    -webkit-tap-highlight-color: transparent;
-  }
-  .boost-btn:active { background: #333; }
-  .boost-btn.sent { color: #44cc44; }
-  .boost-btn.charging {
-    color: #ff6633;
-    animation: pulse 2s ease-in-out infinite;
-  }
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.5; }
-  }
-
-  .heating-mode {
-    font-size: 28px;
-    font-weight: 700;
-    text-transform: capitalize;
-    margin-bottom: 10px;
-  }
-  .heating-mode.heating_trial { color: #44cc44; }
-  .heating-mode.heating_preview { color: #6699ff; }
-  .heating-btns {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .mode-btn {
-    flex: 1;
-    min-width: 80px;
-    border: none;
-    border-radius: 12px;
-    padding: 10px 8px;
-    font-size: 14px;
-    font-weight: 600;
-    cursor: pointer;
-    background: #222;
-    color: #999;
-    transition: background 0.2s;
-    -webkit-tap-highlight-color: transparent;
-  }
-  .mode-btn:active { background: #333; }
-  #comfort-form { display: grid; gap: 10px; }
-  #comfort-form label { display: grid; gap: 3px; }
-  #comfort-form select, #comfort-form input {
-    width: 100%; min-width: 0; padding: 8px; font: inherit;
-    color: inherit; background: #222; border: 1px solid #666; border-radius: 8px;
-  }
-  #comfort-form [hidden] { display: none; }
-  .heating-info {
-    font-size: 13px;
-    color: #666;
-    margin-top: 6px;
-  }
-</style>
-</head>
-<body>
-  <div class="section" id="dhw-card">
-    <h2>Hot water</h2>
-    <div role="group" aria-label="Last hot-water estimate">
-      <span class="estimate-empty" id="estimate-status">No estimate yet</span>
-      <span class="litres" id="litres" hidden></span>
-    </div>
-    <div class="water-temps tank-temps" id="tank-temps" role="group" aria-label="Tank temperatures">
-      <span>Top <span id="tank-top">—</span> <time class="dhw-age" id="tank-top-at" data-tank-time hidden></time></span>
-      <span>Bottom <span id="tank-bottom">—</span> <time class="dhw-age" id="tank-bottom-at" data-tank-time hidden></time></span>
-    </div>
-    <time class="dhw-age estimate-age" id="hw-at" title="Age of the last estimate" hidden></time>
-    <p class="history-line">
-      <span>Heat seen <time id="last-heating">—</time></span>
-      <span>Verified full <time id="last-full">—</time></span>
-    </p>
-    <p class="water-temps" id="circuit-temps" hidden></p>
-    <button class="boost-btn" id="boost-btn" onclick="boostDhw()">Boost</button>
-  </div>
-
-  <div class="section">
-    <h2>Lights</h2>
-    <div id="lights"></div>
-  </div>
-
-  <div class="section">
-    <form id="comfort-form" aria-label="Room comfort">
-      <label>Who
-        <select id="comfort-person" required>
+:root {color-scheme:dark; font-family:system-ui,sans-serif; background:#1a1a2e; color:#f0eff6;}
+* {box-sizing:border-box}
+body {margin:0;padding:14px clamp(12px,3.7vw,18px) 20px}
+main {max-width:480px;margin:auto;text-align:start}
+h2,p {margin:0}
+h2 {font-size:13px;letter-spacing:.095em;text-transform:uppercase;color:#d5d0e7}
+.litres {font-size:clamp(32px,10vw,40px);font-weight:750;line-height:1.12;margin-top:7px}
+.temps {font-size:15px;margin-top:6px}
+.temps span {white-space:nowrap}
+.quiet {font-size:12px;line-height:1.45;color:#c1bfd4}
+.stamps {margin-top:3px}
+.stamps time {white-space:nowrap}
+.lamp-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+button:disabled {opacity:1;cursor:default}
+.lamp,.heat-action,.comfort-form button {min-height:44px;border:1px solid #48465e;border-radius:8px;padding:5px 6px;background:#24233a;color:#f0eff6;font:600 13px system-ui,sans-serif}
+.lamp,.heat-action[data-state="off"] {border:0;background:#000;color:#fff}
+.lamp[data-state="on"],.heat-action[data-state="on"] {border:0;background:#fff;color:#000}
+.shower {display:flex;align-items:center;justify-content:space-between;gap:6px 8px}
+.shower-line {font-size:14px}
+.shower strong {font-size:16px;white-space:nowrap}
+.boost {min-height:44px;border:1px solid #544741;border-radius:8px;padding:5px 12px;font:600 14px system-ui,sans-serif;background:#27232b;color:#ffc1a5}
+section+section {margin-top:16px}
+.comfort-form {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:9px}
+.comfort-form label {display:grid;min-width:0;font-size:14px}
+.sr-only {position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.comfort-form label[hidden] {display:none}
+.comfort-form select,.comfort-form input {min-width:0;width:100%;min-height:44px;font:inherit;color:inherit;border:1px solid #48465e;border-radius:7px;background:#24233a;padding:5px}
+.comfort-form button {grid-column:1/-1}
+.heating-row {display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;justify-content:space-between}
+.heat-action {padding-inline:10px}
+@media (min-width:375px) {
+  .comfort-form select,.comfort-form input {font-size:16px}
+}
+ol {padding:0;margin:6px 0 0;list-style:none}
+li {padding:5px 0;font-size:14px}
+li time {font-variant-numeric:tabular-nums}
+li strong {white-space:nowrap;font-variant-numeric:tabular-nums}
+.draw-tag {color:#cbc7de;font-size:12px}
+.notes {margin-top:9px}
+.boost.sent {color:#9ce79c}
+button:not(:disabled) {cursor:pointer}
+#comfort-result,#heating-result {grid-column:1/-1;overflow-wrap:anywhere}
+#comfort-result:empty,#heating-result:empty {display:none}
+.stamps time {display:inline-block}
+.stamps time[hidden] {display:none}
+#hw-at:not([hidden]) + .heated::before {content:" · "}
+.heat-action:disabled {opacity:.7}
+</style></head><body>
+<main>
+<section id="dhw-card" aria-label="Hot water">
+  <div class="litres"><span id="estimate-status">No estimate yet</span><span id="litres" hidden></span></div>
+  <p class="temps" aria-label="Tank temperatures"><span>Top <strong id="tank-top">—</strong> <time class="quiet" id="tank-top-at" data-tank-time hidden></time></span> ·
+    <span>Bottom <strong id="tank-bottom">—</strong> <time class="quiet" id="tank-bottom-at" data-tank-time hidden></time></span></p>
+  <p class="quiet stamps"><time id="hw-at" hidden></time><span class="heated">Heated hot water <time id="last-heating">—</time></span></p>
+  <p class="quiet" id="circuit-temps" hidden></p>
+</section>
+<section aria-label="Lights"><div class="lamp-grid" id="lights"></div></section>
+<section aria-label="Shower and boost" class="shower">
+  <div><p class="shower-line">Last likely shower · <strong id="shower-litres">—</strong></p>
+    <time class="quiet" id="shower-time"></time></div>
+  <button class="boost" id="boost-btn" onclick="boostDhw()">Boost</button>
+</section>
+<section aria-labelledby="comfort-title">
+<h2 id="comfort-title">Room comfort</h2>
+<form class="comfort-form" id="comfort-form" aria-label="Room comfort">
+      <label><span class="sr-only">Who</span><select id="comfort-person" required>
           <option value="">Choose a person</option>
           <option>Jack</option><option>Carol</option><option>Elvina</option><option>Aldora</option><option>Sterling</option>
         </select>
       </label>
-      <label>Room
-        <select id="comfort-room" required>
+      <label><span class="sr-only">Room</span><select id="comfort-room" required>
           <option value="">Choose a room</option>
           <option value="aldora">Aldora’s room</option><option value="bathroom">Bathroom</option>
           <option value="conservatory">Conservatory</option><option value="elvina">Elvina’s room</option>
@@ -974,30 +910,27 @@ const HOME_PAGE: &str = r#"<!DOCTYPE html>
           <option value="_other">Other room</option>
         </select>
       </label>
-      <label id="comfort-other-label" hidden>Room name <input id="comfort-other" maxlength="80"></label>
-      <label>How did it feel?
-        <select id="comfort-sensation" required>
+      <label id="comfort-other-label" hidden><span class="sr-only">Room name</span><input id="comfort-other" placeholder="Room name" maxlength="80"></label>
+      <label><span class="sr-only">How did it feel?</span><select id="comfort-sensation" required>
           <option value="ok" selected>OK (comfortable)</option>
           <option value="too_hot">Too hot</option><option value="too_cold">Too cold</option>
         </select>
       </label>
-      <label>When (leave blank for now) <input id="comfort-time" type="datetime-local"></label>
+      <label><span class="sr-only">When (optional, defaults to now)</span><input id="comfort-time" type="datetime-local"></label>
       <button type="submit" class="mode-btn" id="comfort-save">Save comfort report</button>
       <div role="status" id="comfort-result"></div>
     </form>
-  </div>
-
-  <div class="section">
-    <h2>Space heating</h2>
-    <div class="heating-mode" id="heating-mode">—</div>
-    <div class="heating-btns">
-      <button class="mode-btn" onclick="heatingAction('preview')">Preview (no writes)</button>
-      <button class="mode-btn" onclick="heatingAction('start-trial')">Start adaptive period</button>
-      <button class="mode-btn" onclick="heatingAction('handback')">Return to Vaillant control</button>
-    </div>
-    <div class="heating-info" id="heating-reason"></div>
-    <div role="status" id="heating-result"></div>
-  </div>
+</section>
+<section aria-label="Draws since last heat">
+  <ol id="draws" aria-label="Recorded draws, newest first"></ol>
+  <p class="quiet notes" id="draw-note">Draw history unavailable.</p>
+</section>
+<section class="heating-row" aria-labelledby="heating-title">
+<h2 id="heating-title">Space heating</h2>
+<button class="heat-action" id="heating-action" type="button" disabled>Checking status…</button>
+  <div role="status" id="heating-result"></div>
+</section>
+</main>
 
 <script>
 const LIGHTS = ['landing', 'hall', 'top_landing'];
@@ -1017,10 +950,13 @@ function validSavedWater(r) {
   return r && Number.isFinite(r.min) && Number.isFinite(r.max) && r.min >= 0
     && r.max >= r.min && Number.isFinite(r.at) && r.at > 0;
 }
+const londonFormat = options => new Intl.DateTimeFormat('en-GB', {timeZone:'Europe/London', ...options});
+const clockFormat = londonFormat({hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
+const dateFormat = londonFormat({day:'2-digit', month:'2-digit', year:'2-digit'});
+const shortDate = londonFormat({day:'numeric', month:'short'});
 function displayAge(at) {
   const minutes = Math.max(0, Math.floor((Date.now() - at) / 60000));
-  if (minutes === 0) return 'under 1 min ago';
-  if (minutes < 60) return minutes + ' min ago';
+  if (minutes < 60) return Math.max(1, minutes) + ' min ago';
   const [amount, unit] = minutes < 1440
     ? [Math.floor(minutes / 60), 'hour'] : [Math.floor(minutes / 1440), 'day'];
   return amount + ' ' + unit + (amount === 1 ? '' : 's') + ' ago';
@@ -1039,7 +975,7 @@ function showDhwAge(id, at) {
   renderDhwAge(time);
 }
 function litresText({min,max}) {
-  if (min === 0 && max > 0) return 'up to ' + Math.round(max) + ' L';
+  if (min === 0 && max > 0) return 'Up to ' + Math.round(max) + ' L';
   return (min === max ? Math.round(min) : Math.round(min) + '–' + Math.round(max)) + ' L';
 }
 function renderHotWater() {
@@ -1049,7 +985,10 @@ function renderHotWater() {
   status.hidden = !!lastWater;
   amount.hidden = time.hidden = !lastWater;
   amount.textContent = lastWater ? litresText(lastWater) : '';
-  if (lastWater) showDhwAge('hw-at', lastWater.at);
+  if (lastWater) {
+    time.dateTime = new Date(lastWater.at).toISOString();
+    time.textContent = 'Updated ' + clockFormat.format(lastWater.at) + ' ' + dateFormat.format(lastWater.at);
+  }
 }
 function showHistoryAge(id, value) {
   const at = typeof value === 'string' ? Date.parse(value) : NaN;
@@ -1068,7 +1007,6 @@ async function updateHotWater() {
     const data = await response.json();
     if (!data.ok || poll !== waterPoll) return;
     showHistoryAge('last-heating', data.last_dhw_heating_at);
-    showHistoryAge('last-full', data.last_verified_full_at);
 
     const saved = data.last_known_estimate;
     const stored = data.last_recorded_estimate;
@@ -1094,25 +1032,28 @@ async function updateHotWater() {
 function buildLights() {
   const container = document.getElementById('lights');
   LIGHTS.forEach(name => {
-    const row = document.createElement('div');
-    row.className = 'light-row';
-    row.id = 'light-' + name;
-    row.innerHTML = `
-      <span class="light-name">${name.replaceAll('_', ' ')}</span>
-      <div class="toggle" id="toggle-${name}"></div>`;
-    row.addEventListener('click', () => toggleLight(name));
-    container.appendChild(row);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'lamp';
+    button.id = 'light-' + name;
+    button.textContent = name[0].toUpperCase() + name.slice(1).replaceAll('_', ' ');
+    button.addEventListener('click', () => toggleLight(name));
+    container.appendChild(button);
   });
+}
+
+function showLight(name, on) {
+  const button = document.getElementById('light-' + name);
+  if (!button) return;
+  button.dataset.state = on ? 'on' : 'off';
+  button.setAttribute('aria-pressed', String(on));
 }
 
 async function toggleLight(name) {
   try {
     const r = await fetch('/api/lights/' + name + '/toggle', { method: 'POST' });
     const d = await r.json();
-    if (d.ok) {
-      const el = document.getElementById('toggle-' + name);
-      el.className = d.state === 'ON' ? 'toggle on' : 'toggle';
-    }
+    if (r.ok && d.ok) showLight(name, d.state === 'ON');
   } catch(e) { console.error(e); }
 }
 
@@ -1122,8 +1063,7 @@ async function updateLights() {
     const d = await r.json();
     if (!d.ok) return;
     for (const [name, state] of Object.entries(d.lights)) {
-      const el = document.getElementById('toggle-' + name);
-      if (el) el.className = state.on ? 'toggle on' : 'toggle';
+      showLight(name, state.on);
     }
   } catch(e) { console.error(e); }
 }
@@ -1151,7 +1091,7 @@ async function updateTankProbe(probe) {
     const at = typeof reading?.sample_at === 'string' ? Date.parse(reading.sample_at) : NaN;
     if (!Number.isFinite(reading?.celsius) || !Number.isFinite(at) || at <= tankReadingAt[probe]) return;
     tankReadingAt[probe] = at;
-    document.getElementById('tank-' + probe).textContent = formatWaterTemp(reading.celsius);
+    document.getElementById('tank-' + probe).textContent = Math.round(reading.celsius) + '°C';
     showDhwAge('tank-' + probe + '-at', at);
   } catch {
     // Keep the last reading for this probe, including its original time.
@@ -1182,10 +1122,10 @@ async function updateDhwStatus() {
     const btn = document.getElementById('boost-btn');
     if (d.charging) {
       btn.textContent = 'Boosting…';
-      btn.className = 'boost-btn charging';
+      btn.className = 'boost charging';
     } else {
       btn.textContent = 'Boost';
-      btn.className = 'boost-btn';
+      btn.className = 'boost';
     }
   } catch {
     showCircuitTemps({});
@@ -1194,44 +1134,119 @@ async function updateDhwStatus() {
   }
 }
 
+const drawLitres = litres => litres < 1 ? '<1 L' : '~' + Math.round(litres) + ' L';
+let drawPoll = 0;
+async function updateDraws() {
+  const poll = ++drawPoll;
+  try {
+    const response = await fetch('/api/dhw/draws');
+    if (!response.ok) return;
+    const d = await response.json();
+    if (poll !== drawPoll || d.ok !== true) return;
+    const shower = d.last_likely_shower;
+    const hasWindow = Number.isFinite(Date.parse(d.heat_at));
+    const rows = hasWindow ? [...d.draws].sort((a,b) => Date.parse(b.started_at) - Date.parse(a.started_at)) : [];
+    const items = rows.map(draw => {
+      const li = document.createElement('li');
+      const time = document.createElement('time');
+      time.dateTime = draw.started_at;
+      time.textContent = clockFormat.format(Date.parse(draw.started_at));
+      const amount = document.createElement('strong');
+      amount.textContent = drawLitres(draw.litres);
+      li.append(time, ' · ', amount);
+      if (draw.likely_shower) {
+        const tag = document.createElement('span');
+        tag.className = 'draw-tag';
+        tag.textContent = 'Likely shower';
+        li.append(' · ', tag);
+      }
+      return li;
+    });
+    const time = document.getElementById('shower-time');
+    const at = shower ? Date.parse(shower.started_at) : NaN;
+    time.textContent = shower ? clockFormat.format(at) + ' · ' + shortDate.format(at) : '';
+    if (shower) time.dateTime = shower.started_at;
+    else time.removeAttribute('datetime');
+    document.getElementById('shower-litres').textContent = shower ? drawLitres(shower.litres) : '—';
+    document.getElementById('draws').replaceChildren(...items);
+    document.getElementById('draw-note').textContent = !hasWindow ? 'Draw history unavailable.'
+      : (rows.length ? 'About ' + Math.round(d.observed_litres) + ' L in recorded draws.' : 'No recorded draws since last heat.')
+        + (d.history_incomplete ? ' History incomplete.' : ' Brief draws may be missed between samples.');
+  } catch {
+    // Keep the previous window intact when the history endpoint is unavailable.
+  }
+}
+
+const heatButton = document.getElementById('heating-action');
+const heatResult = document.getElementById('heating-result');
+const handbackKey = 'heating.unconfirmedHandback.v1';
+let needsEvidence = false;
+try { needsEvidence = localStorage.getItem(handbackKey) === '1'; } catch {}
+function requireEvidence(needed) {
+  needsEvidence = needed;
+  try {
+    if (needed) localStorage.setItem(handbackKey, '1');
+    else localStorage.removeItem(handbackKey);
+  } catch {}
+}
+function verifiedHandback(d) {
+  // The controller force-reads all three baseline registers on hand-back, including retries.
+  return d.mode === 'disabled' && d.handback_pending === false && d.ledger_close_pending === false
+    && ['handed_back','unchanged','finished'].includes(d.action) && Array.isArray(d.verified)
+    && ['Hc1HeatCurve=', 'Hc1MinFlowTempDesired=', 'Z1OpMode=auto '].every(prefix =>
+      d.verified.some(s => typeof s === 'string' && s.startsWith(prefix) && / \(verified(?:, (?:written|unchanged))?\)$/.test(s)));
+}
+let heatPoll = 0, heatBusy = false, nextAction = null;
+function heatingControl(action) {
+  nextAction = action;
+  heatButton.disabled = !action || heatBusy;
+  heatButton.dataset.state = action === 'handback' ? 'on' : 'off';
+  heatButton.textContent = action === 'handback' ? 'Return to Vaillant control'
+    : action === 'start-trial' ? 'Start adaptive period' : 'Status unavailable';
+}
 async function updateHeating() {
-  const el = document.getElementById('heating-mode');
-  const reason = document.getElementById('heating-reason');
+  if (heatBusy) return;
+  const poll = ++heatPoll;
   try {
     const r = await fetch('/api/heating/status');
     const d = await r.json();
-    if (!r.ok || typeof d.mode !== 'string') throw new Error(d.error || 'No controller status');
-    el.textContent = d.handback_pending ? 'Hand-back not verified'
-      : d.mode === 'disabled' ? 'Controller disabled'
-      : d.mode === 'occupied' && d.write_scope === 'heating_only' ? 'Adaptive space heating'
-      : d.mode.replaceAll('_', ' ');
-    el.className = 'heating-mode ' + d.mode;
-    reason.textContent = d.last_reason || '';
-  } catch (e) {
-    el.textContent = 'Status unavailable';
-    reason.textContent = e.message;
+    if (poll !== heatPoll) return;
+    if (!r.ok || d.ok === false) throw new Error();
+    const inactive = ['disabled','monitor_only'].includes(d.mode);
+    const active = d.mode === 'heating_trial' || (d.mode === 'occupied' && d.write_scope === 'heating_only');
+    if (d.handback_pending === true || d.ledger_close_pending === true) requireEvidence(true);
+    heatingControl(!inactive && !active ? null : active || needsEvidence ? 'handback'
+      : d.handback_pending === false && d.ledger_close_pending !== true ? 'start-trial' : null);
+  } catch {
+    if (poll === heatPoll) heatingControl(null);
   }
 }
 
 async function heatingAction(action) {
+  if (heatBusy || !action || action !== nextAction) return;
   if (action === 'start-trial' && !confirm('Start the supervised space-heating trial now? The controller may change heating settings. Hot water stays with the Vaillant.')) return;
-  const result = document.getElementById('heating-result');
-  const buttons = document.querySelectorAll('.heating-btns button');
-  buttons.forEach(b => b.disabled = true);
-  result.textContent = 'Waiting for controller…';
+  heatBusy = true;
+  ++heatPoll;
+  heatButton.disabled = true;
+  if (action === 'handback') requireEvidence(true);
+  heatResult.textContent = 'Waiting for controller…';
   try {
-    const r = await fetch('/api/heating/action/' + action, {method: 'POST'});
+    const r = await fetch('/api/heating/action/' + action, {method:'POST'});
     const d = await r.json();
     if (!r.ok || d.ok !== true) throw new Error(d.error || d.reason || 'No acknowledgement');
-    result.textContent = d.summary || (action === 'handback' ? 'Hand-back verified.'
-      : action === 'preview' ? 'Preview: ' + JSON.stringify(d)
-      : 'Adaptive period acknowledged.');
+    if (action === 'handback') {
+      if (!verifiedHandback(d)) throw new Error('No verified hand-back readback');
+      requireEvidence(false);
+      heatResult.textContent = 'Hand-back verified.';
+    } else heatResult.textContent = d.summary || 'Adaptive period acknowledged.';
   } catch (e) {
-    result.textContent = 'Action unconfirmed: ' + e.message + '. Check controller status.';
+    heatResult.textContent = 'Action unconfirmed: ' + e.message + '. Check controller status.';
   }
-  buttons.forEach(b => b.disabled = false);
+  nextAction = null;
+  heatBusy = false;
   await updateHeating();
 }
+heatButton.addEventListener('click', () => heatingAction(nextAction));
 
 const comfort = id => document.getElementById('comfort-' + id);
 const comfortKey = 'heating.pendingComfort';
@@ -1289,6 +1304,8 @@ comfort('form').addEventListener('submit', async event => {
 try { restoreComfort(); } catch { comfort('result').textContent = 'Unable to read the pending report on this device.'; }
 
 buildLights();
+updateDraws();
+setInterval(updateDraws, 30000);
 updateHotWater();
 updateLights();
 updateTankTemps();
@@ -1296,7 +1313,7 @@ updateDhwStatus();
 updateHeating();
 setInterval(updateHotWater, 30000);
 setInterval(() => {
-  document.querySelectorAll('#dhw-card time[datetime]').forEach(renderDhwAge);
+  document.querySelectorAll('#dhw-card time[datetime]:not(#hw-at)').forEach(renderDhwAge);
 }, 10000);
 setInterval(updateLights, 5000);
 setInterval(updateTankTemps, 10000);
@@ -5206,6 +5223,47 @@ gap_dissolved = 2.0
         async fn write_dhw(&self, s: &DhwState) -> bool {
             write_dhw_to_pg(self, s).await
         }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn pg_draw_history_uses_source_times_and_keeps_preheat_shower() {
+        let mut client = real_pg_client().await;
+        let pg = client.transaction().await.unwrap();
+        pg.batch_execute(
+            "CREATE TEMP TABLE multical (time timestamptz, dhw_flow int, dhw_t2 real);
+             CREATE TEMP TABLE ebusd_poll_text (time timestamptz, field text, value text);
+             INSERT INTO multical VALUES
+                ('2026-01-02 08:00:00Z', 0, 16.5),
+                ('2026-01-02 08:03:00Z', 0, 22.5),
+                ('2026-01-02 08:04:00Z', 0, 22.5),
+                ('2026-01-02 08:04:10Z', 360, 20),
+                ('2026-01-02 08:04:20Z', 0, 20);
+             INSERT INTO multical
+                SELECT '2026-01-02 08:00:00Z'::timestamptz + n * interval '10s',
+                       390, CASE WHEN n < 9 THEN 16.5 ELSE 22.5 END
+                FROM generate_series(1, 17) AS n;
+             INSERT INTO ebusd_poll_text VALUES
+                ('2026-01-02 08:03:30Z', 'Statuscode', 'Warm_Water_Compressor_active'),
+                ('2026-01-02 08:04:00Z', 'Statuscode', 'Heating_Compressor_active');",
+        )
+        .await
+        .unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-01-02T08:04:20Z")
+            .unwrap()
+            .to_utc();
+        let history = dhw_history::read(&pg, now).await.unwrap();
+        let json = serde_json::to_value(history).unwrap();
+        assert_eq!(json["heat_at"], "2026-01-02T08:04:00+00:00");
+        assert_eq!(json["draws"].as_array().unwrap().len(), 1);
+        assert_eq!(json["draws"][0]["started_at"], "2026-01-02T08:04:10+00:00");
+        assert_eq!(json["observed_litres"], 1.0);
+        assert_eq!(
+            json["last_likely_shower"]["started_at"],
+            "2026-01-02T08:00:10+00:00"
+        );
+        assert_eq!(json["history_incomplete"], false);
+        pg.rollback().await.unwrap();
     }
 
     #[tokio::test]

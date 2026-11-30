@@ -4,7 +4,7 @@ This file records durable test specifications for the highest-value DHW and moti
 
 Each leaf section lists its compiled Rust test names on a `Tests:` line, in backticks separated by commas. Find names with `cargo test --locked -- --list`. The default suite checks that each name exists, including ignored database tests; this does not prove every assertion in the specification.
 
-For the embedded hot-water presentation regression, run `node tests/dhw-dashboard.mjs` from the repository root. It exercises the actual JavaScript with mocked responses, including bounds, zero, history, expiry and reload.
+For the embedded hot-water presentation regression, run `node tests/dhw-dashboard.mjs` from the repository root. It exercises the actual JavaScript with mocked responses, including dated ranges and zero, independent probes, London-local draw times, stale history and unconfirmed hand-back.
 
 The regular suite must not contact household actuators. eBUS and heating HTTP fixtures bind ephemeral loopback ports and pass those endpoints to the code under test. Connection-refusal tests reserve a loopback port without listening; they never assume a service port is free.
 
@@ -43,6 +43,12 @@ Test the litre balance before the first pulse, the pulse that catches up, and th
 Cover nonuniform intervals, positive flow below the thermal threshold, duplicate and conflicting timestamps, missed flow, reset/invalid input, exact 25 s continuity, pre-draw temperature caps, 40°C sustained cutoff, and subtraction after a cap. The model must not increase litres or claim unobserved water use across a gap.
 
 Tests: `dhw_draw::tests::six_litre_draw_and_delayed_pulse_are_one_draw`
+
+## Dashboard draw history
+
+Reconstruct bounded complete draws at actual sample cadence, including small draws. Reject unknown or open edges and do not split a draw across the observed heat hand-off. Preserve a likely shower before that hand-off without adding it to the post-heat total. Require steady flow plus a sustained warm inlet rise for the shower label, not an initial dip.
+
+Tests: `dhw_history::tests::heat_boundary_requires_a_close_explicit_non_dhw_handoff`, `dhw_history::tests::integrates_complete_draws_at_actual_spacing_including_low_flow`, `dhw_history::tests::rejects_broken_draws_but_retains_later_bounded_draws`, `dhw_history::tests::marks_unknown_coverage_even_without_a_positive_sample`, `dhw_history::tests::identifies_a_likely_shower_before_heat_without_adding_it_to_recent_volume`, `dhw_history::tests::a_draw_spanning_the_handoff_is_not_counted_as_post_heat`, `dhw_history::tests::abstains_without_steady_flow_and_sustained_warm_recovery`, `dhw_history::tests::serializes_nullable_history_fields_and_draw_timestamp`
 
 ## DHW standby decay
 
@@ -633,6 +639,12 @@ Run these ignored tests against a disposable TimescaleDB on loopback, never agai
 Set `Z2M_TEST_PG_URL` to the fixture connection URL (explicit host `127.0.0.1`); run `cargo test --locked -- --ignored`. Seed `multical`, `dhw`, and `dhw_capacity` with recent synthetic rows. The tests do not load the service config or credentials.
 
 All write-path live-PG tests must run inside a transaction and roll it back before finishing. They exist to verify typing and timestamp behaviour against the real schema, not to leave marker rows in the production `dhw` hypertable.
+
+### Draw archive decodes PostgreSQL flow and inlet temperature
+
+Replay a shower preceding a compressor hand-off and a smaller complete draw afterward with transaction-local tables matching sampled integer flow and real T2. The after-heat window includes only the small draw, but the shower remains independently available.
+
+Tests: `tests::pg_draw_history_uses_source_times_and_keeps_preheat_shower`
 
 ### NULL invalidation uses the existing hypertable
 

@@ -2,6 +2,16 @@
 
 Dated release checks and superseded production data reviews live here. Their results apply to the builds and observation windows named, not to the current plant. [Plan](plan.md) owns the operational queue and latest aggregate review.
 
+## Household dashboard and draw history release check: 2026-11-30
+
+At 12:38:31 UTC the guard read space-heating compressor active, pump on and DHW mode auto before restarting the hub. The ARM64 checksum matched the running process, the service was active with zero automatic restarts, and the installed TOML and 220 L calibration were unchanged. No heating, Boost or light command was issued for verification. Verified rollback binary: `/var/backups/z2m-hub/20261130T123830Z-dashboard-draw-history.G4R8ut3h/z2m-hub`.
+
+A live 320 px Chromium check verified the compact page order, dated estimate, independent whole-degree tank displays, the last likely shower, newest-first draws, a visible comfort form, and one contextual space-heating button. The read-only draw endpoint returned a partial history with complete measured events and no invented draw for the telemetry holes. An offline retained-data replay and the disposable PostgreSQL suite verified the draw calculation and reporting boundary. See [Dashboard draw history](dhw.md#dashboard-draw-history).
+
+At 12:43:32 UTC a follow-up layout release put Room comfort before the last shower, Boost and recorded draws. A live 320 px browser confirmed the new order. The same physical DHW safety guard passed, the config was unchanged, and the verified pre-layout binary is at `/var/backups/z2m-hub/20261130T124331Z-dashboard-room-comfort.4FL6FGJH/z2m-hub`.
+
+At 12:45:57 UTC the final layout put the last likely shower and Boost above Room comfort, with only the draw history below the form. The guarded restart passed, and a live 320 px browser confirmed the order. Verified pre-layout binary: `/var/backups/z2m-hub/20261130T124556Z-dashboard-usage-order.8UVxkZgW/z2m-hub`.
+
 ## Compact hot-water card release check: 2026-11-30
 
 The final guarded restart at 09:36:06 UTC installed the compact card. A live 320 px browser showed **up to 148 L** and **under 1 min ago** on one line, Top 45.2°C and Bottom 34.0°C together, and compact heat and verified-full history. The card height was 150 px with no horizontal overflow. A local 320 px replay also checked the older-probe and active-circuit cases.
