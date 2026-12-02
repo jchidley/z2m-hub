@@ -3,6 +3,8 @@ use dhw_draw::Balance;
 mod dhw_gap;
 mod dhw_history;
 mod dhw_hot;
+mod lighting;
+use lighting::{AutomationState, Power, MOTION_LIGHTS};
 
 use chrono::{DateTime, Utc};
 use dhw_gap::{
@@ -227,13 +229,6 @@ struct Z2mMessage {
     payload: serde_json::Value,
 }
 
-struct AutomationState {
-    lights_off_at: Option<Instant>,
-    suppressed_until: Option<Instant>,
-    illuminance: std::collections::HashMap<String, f64>,
-    ignore_off_until: std::collections::HashMap<String, Instant>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum DhwChargeState {
@@ -327,21 +322,17 @@ struct AppState {
     http_client: reqwest::Client,
     pg: Arc<dyn PgAccess>,
     cmd_tx: broadcast::Sender<Z2mMessage>,
+    automation: Arc<Mutex<AutomationState>>,
     z2m_state: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
     dhw_state: Arc<Mutex<DhwState>>,
 }
 
 const Z2M_WS_URL: &str = "ws://emonpi:8080/api";
-const LIGHTS: &[&str] = &["landing", "hall", "top_landing"];
-const MOTION_LIGHTS: &[&str] = &["landing", "hall"];
-const OFF_DELAY: Duration = Duration::from_secs(300);
-const OFF_REPORT_GRACE: Duration = Duration::from_secs(2);
+const LIGHTS: &[&str] = &[MOTION_LIGHTS[0], MOTION_LIGHTS[1], "top_landing"];
 const Z2M_IDLE: Duration = Duration::from_secs(300);
 const Z2M_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const HTTP_PORT: u16 = 3030;
-
-const MOTION_SENSORS: &[(&str, f64)] = &[("landing_motion", 15.0), ("hall_motion", 15.0)];
 
 #[tokio::main]
 async fn main() {
@@ -354,12 +345,7 @@ async fn main() {
 
     info!("z2m-hub starting");
 
-    let automation_state = Arc::new(Mutex::new(AutomationState {
-        lights_off_at: None,
-        suppressed_until: None,
-        illuminance: std::collections::HashMap::new(),
-        ignore_off_until: std::collections::HashMap::new(),
-    }));
+    let automation_state = Arc::new(Mutex::new(AutomationState::default()));
 
     let (cmd_tx, _) = broadcast::channel::<Z2mMessage>(64);
 
@@ -417,6 +403,7 @@ async fn main() {
         http_client: reqwest::Client::new(),
         pg: pg.clone(),
         cmd_tx: cmd_tx.clone(),
+        automation: automation_state.clone(),
         z2m_state: z2m_state.clone(),
         dhw_state: dhw_state.clone(),
     };
@@ -587,72 +574,66 @@ where
     }
 }
 
+fn send_light(cmd_tx: &broadcast::Sender<Z2mMessage>, name: &str, power: Power) -> bool {
+    cmd_tx
+        .send(Z2mMessage {
+            topic: format!("{name}/set"),
+            payload: serde_json::json!({"state": power.name()}),
+        })
+        .is_ok()
+}
+
 async fn api_light_on(
     State(state): State<AppState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    Path(name): Path<String>,
 ) -> Json<serde_json::Value> {
-    if !LIGHTS.contains(&name.as_str()) {
-        return Json(serde_json::json!({"ok": false, "error": "unknown light"}));
-    }
-    let msg = Z2mMessage {
-        topic: format!("{name}/set"),
-        payload: serde_json::json!({"state": "ON"}),
-    };
-    let _ = state.cmd_tx.send(msg);
-    info!("HTTP: turning ON {name}");
-    Json(serde_json::json!({"ok": true, "light": name, "state": "ON"}))
+    request_light(&state, name, Some(Power::On)).await
 }
 
 async fn api_light_off(
     State(state): State<AppState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    Path(name): Path<String>,
 ) -> Json<serde_json::Value> {
-    if !LIGHTS.contains(&name.as_str()) {
-        return Json(serde_json::json!({"ok": false, "error": "unknown light"}));
-    }
-    let msg = Z2mMessage {
-        topic: format!("{name}/set"),
-        payload: serde_json::json!({"state": "OFF"}),
-    };
-    let _ = state.cmd_tx.send(msg);
-    info!("HTTP: turning OFF {name}");
-    Json(serde_json::json!({"ok": true, "light": name, "state": "OFF"}))
+    request_light(&state, name, Some(Power::Off)).await
 }
 
 async fn api_light_toggle(
     State(state): State<AppState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    Path(name): Path<String>,
+) -> Json<serde_json::Value> {
+    request_light(&state, name, None).await
+}
+
+async fn request_light(
+    state: &AppState,
+    name: String,
+    requested: Option<Power>,
 ) -> Json<serde_json::Value> {
     if !LIGHTS.contains(&name.as_str()) {
         return Json(serde_json::json!({"ok": false, "error": "unknown light"}));
     }
-    let current = {
-        let zs = state.z2m_state.lock().await;
-        zs.get(&name)
-            .and_then(|v| v.get("state"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("OFF")
-            .to_string()
+    let mut automation = state.automation.lock().await;
+    let power = match requested {
+        Some(power) => power,
+        None => {
+            let zs = state.z2m_state.lock().await;
+            match zs.get(&name).and_then(Power::from_payload) {
+                Some(Power::On) => Power::Off,
+                _ => Power::On,
+            }
+        }
     };
-    let new_state = if current == "ON" { "OFF" } else { "ON" };
-    let msg = Z2mMessage {
-        topic: format!("{name}/set"),
-        payload: serde_json::json!({"state": new_state}),
-    };
-    let _ = state.cmd_tx.send(msg);
-    info!("HTTP: toggling {name} {current} → {new_state}");
-    Json(serde_json::json!({"ok": true, "light": name, "state": new_state}))
+    automation.dashboard(&name, power, Instant::now(), &mut |light, power| {
+        send_light(&state.cmd_tx, light, power)
+    });
+    Json(serde_json::json!({"ok": true, "light": name, "state": power.name()}))
 }
 
 async fn api_lights_state(State(state): State<AppState>) -> Json<serde_json::Value> {
     let zs = state.z2m_state.lock().await;
     let mut lights = serde_json::Map::new();
     for &name in LIGHTS {
-        let on = zs
-            .get(name)
-            .and_then(|v| v.get("state"))
-            .and_then(|v| v.as_str())
-            == Some("ON");
+        let on = zs.get(name).and_then(Power::from_payload) == Some(Power::On);
         lights.insert(name.to_string(), serde_json::json!({"on": on}));
     }
     Json(serde_json::json!({"ok": true, "lights": lights}))
@@ -2159,20 +2140,12 @@ async fn timer_loop(state: Arc<Mutex<AutomationState>>, cmd_tx: broadcast::Sende
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     loop {
         interval.tick().await;
-        let mut s = state.lock().await;
-        if let Some(off_at) = s.lights_off_at {
-            if Instant::now() >= off_at {
-                info!("Timer expired — turning OFF {MOTION_LIGHTS:?}");
-                s.lights_off_at = None;
-                for light in MOTION_LIGHTS {
-                    let msg = Z2mMessage {
-                        topic: format!("{light}/set"),
-                        payload: serde_json::json!({"state": "OFF"}),
-                    };
-                    let _ = cmd_tx.send(msg);
-                }
-            }
-        }
+        state
+            .lock()
+            .await
+            .tick(Instant::now(), &mut |light, power| {
+                send_light(&cmd_tx, light, power)
+            });
     }
 }
 
@@ -2188,7 +2161,11 @@ async fn z2m_connection_loop(
             Ok(Ok((mut ws, _))) => {
                 use tokio_tungstenite::tungstenite::Message;
                 info!("Connected to Z2M");
-                let mut commands = cmd_tx.subscribe();
+                let mut commands = {
+                    let mut automation = state.lock().await;
+                    automation.begin_connection();
+                    cmd_tx.subscribe()
+                };
                 let mut deadline = Instant::now() + Z2M_IDLE;
                 let mut probing = false;
                 loop {
@@ -2275,97 +2252,40 @@ async fn handle_z2m_message(
         }
     };
 
-    if !msg.topic.starts_with("bridge/") && !msg.topic.contains('/') {
-        let mut zs = z2m_state.lock().await;
-        zs.insert(msg.topic.clone(), msg.payload.clone());
-    }
-
     match msg.topic.as_str() {
-        "bridge/state" => {
-            info!("Z2M bridge state: {}", msg.payload);
-        }
+        "bridge/state" => info!("Z2M bridge state: {}", msg.payload),
         "bridge/info" => {
             if let Some(version) = msg.payload.get("version") {
                 info!("Z2M version: {version}");
             }
         }
-        topic if MOTION_SENSORS.iter().any(|(name, _)| *name == topic) => {
-            let threshold = MOTION_SENSORS
-                .iter()
-                .find(|(name, _)| *name == topic)
-                .unwrap()
-                .1;
-            let mut s = state.lock().await;
-
-            if s.lights_off_at.is_none() {
-                if let Some(lux) = msg.payload.get("illuminance").and_then(|v| v.as_f64()) {
-                    s.illuminance.insert(topic.to_string(), lux);
+        topic if !topic.is_empty() && !topic.contains('/') => {
+            let mut automation = state.lock().await;
+            let mut emit = |light: &str, power| send_light(cmd_tx, light, power);
+            let now = Instant::now();
+            let mut payload = msg.payload;
+            let power = Power::from_payload(&payload);
+            if let (Some(i), Some(power)) = (
+                MOTION_LIGHTS.iter().position(|&light| light == topic),
+                power,
+            ) {
+                if !automation.relay_report(i, power, now, &mut emit) {
+                    return true;
                 }
             }
+            automation.motion_report(topic, &payload, now, &mut emit);
 
-            if let Some(until) = s.suppressed_until {
-                if Instant::now() >= until {
-                    s.suppressed_until = None;
-                }
-            }
-
-            if let Some(occupancy) = msg.payload.get("occupancy").and_then(|v| v.as_bool()) {
-                if occupancy {
-                    if s.suppressed_until.is_some() {
-                    } else if s.lights_off_at.is_some() {
-                        s.lights_off_at = Some(Instant::now() + OFF_DELAY);
-                        info!("Motion on {topic} — lights already on, reset timer");
+            let mut zs = z2m_state.lock().await;
+            if LIGHTS.contains(&topic) && power.is_none() {
+                if let Some(prior) = zs.get(topic).and_then(Power::from_payload) {
+                    if let Some(fields) = payload.as_object_mut() {
+                        fields.insert("state".into(), prior.name().into());
                     } else {
-                        let lux = s.illuminance.get(topic).copied().unwrap_or(0.0);
-                        if lux <= threshold {
-                            let now = Instant::now();
-                            info!("Motion on {topic} (lux={lux}, threshold={threshold}) — turning ON {MOTION_LIGHTS:?}");
-
-                            for light in MOTION_LIGHTS {
-                                let on_msg = Z2mMessage {
-                                    topic: format!("{light}/set"),
-                                    payload: serde_json::json!({"state": "ON"}),
-                                };
-                                let _ = cmd_tx.send(on_msg);
-                                s.ignore_off_until
-                                    .insert((*light).to_string(), now + OFF_REPORT_GRACE);
-                            }
-
-                            s.lights_off_at = Some(now + OFF_DELAY);
-                            info!("Scheduled {MOTION_LIGHTS:?} OFF in {OFF_DELAY:?}");
-                        } else {
-                            info!("Motion on {topic} (lux={lux}, threshold={threshold}) — too bright, skipping");
-                        }
+                        return true;
                     }
                 }
             }
-        }
-        topic if MOTION_LIGHTS.contains(&topic) => {
-            if let Some(state_val) = msg.payload.get("state").and_then(|v| v.as_str()) {
-                if state_val == "OFF" {
-                    let mut s = state.lock().await;
-                    if s.lights_off_at.is_some() {
-                        let now = Instant::now();
-                        if s.ignore_off_until
-                            .get(topic)
-                            .is_some_and(|ignore_until| now < *ignore_until)
-                        {
-                            info!("Ignoring early OFF on {topic} after automation ON; retrying ON");
-                            let on_msg = Z2mMessage {
-                                topic: format!("{topic}/set"),
-                                payload: serde_json::json!({"state": "ON"}),
-                            };
-                            let _ = cmd_tx.send(on_msg);
-                        } else {
-                            s.lights_off_at = None;
-                            s.suppressed_until = Some(now + OFF_DELAY);
-                            info!(
-                                "Manual OFF on {topic} — automation suppressed for {OFF_DELAY:?}"
-                            );
-                        }
-                    }
-                }
-            }
+            zs.insert(msg.topic.clone(), payload);
         }
         _ => {}
     }
@@ -2485,12 +2405,7 @@ mod tests {
     }
 
     fn test_automation_state() -> Arc<Mutex<AutomationState>> {
-        Arc::new(Mutex::new(AutomationState {
-            lights_off_at: None,
-            suppressed_until: None,
-            illuminance: std::collections::HashMap::new(),
-            ignore_off_until: std::collections::HashMap::new(),
-        }))
+        Arc::new(Mutex::new(AutomationState::default()))
     }
 
     fn env_lock() -> &'static StdMutex<()> {
@@ -2613,6 +2528,7 @@ mod tests {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             pg,
             cmd_tx,
+            automation: test_automation_state(),
             z2m_state: Arc::new(Mutex::new(std::collections::HashMap::new())),
             dhw_state: Arc::new(Mutex::new(test_state())),
         }
@@ -4550,11 +4466,6 @@ gap_dissolved = 2.0
             serde_json::json!({"state": "ON", "brightness": 180}),
         )])));
 
-        {
-            let mut s = state.lock().await;
-            s.suppressed_until = Some(tokio::time::Instant::now() + Duration::from_secs(30));
-        }
-
         handle_z2m_message("not-json", &state, &cmd_tx, &z2m_state).await;
 
         assert!(cmd_rx.try_recv().is_err());
@@ -4563,535 +4474,337 @@ gap_dissolved = 2.0
             zs.get("top_landing"),
             Some(&serde_json::json!({"state": "ON", "brightness": 180}))
         );
-        drop(zs);
-
-        let s = state.lock().await;
-        assert!(s.suppressed_until.is_some());
-        assert!(s.lights_off_at.is_none());
-        assert!(s.illuminance.is_empty());
     }
 
-    #[tokio::test]
-    async fn dark_motion_turns_on_both_motion_lights_and_arms_timer() {
-        let state = test_automation_state();
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"hall_motion","payload":{"occupancy":true,"illuminance":10.0}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        let first = cmd_rx.try_recv().expect("first ON command");
-        let second = cmd_rx.try_recv().expect("second ON command");
-        assert_eq!(first.topic, "landing/set");
-        assert_eq!(first.payload, serde_json::json!({"state": "ON"}));
-        assert_eq!(second.topic, "hall/set");
-        assert_eq!(second.payload, serde_json::json!({"state": "ON"}));
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_some());
-        assert_eq!(s.illuminance.get("hall_motion"), Some(&10.0));
-        drop(s);
-
-        let zs = z2m_state.lock().await;
-        assert_eq!(
-            zs.get("hall_motion"),
-            Some(&serde_json::json!({"occupancy": true, "illuminance": 10.0}))
-        );
+    struct LightingFixture {
+        app: AppState,
+        rx: broadcast::Receiver<Z2mMessage>,
     }
 
-    #[tokio::test]
-    async fn motion_at_darkness_threshold_still_triggers_lights() {
-        let state = test_automation_state();
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"landing_motion","payload":{"occupancy":true,"illuminance":15.0}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert_eq!(
-            cmd_rx.try_recv().expect("first ON command").topic,
-            "landing/set"
-        );
-        assert_eq!(
-            cmd_rx.try_recv().expect("second ON command").topic,
-            "hall/set"
-        );
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_some());
-        assert_eq!(s.illuminance.get("landing_motion"), Some(&15.0));
-    }
-
-    #[tokio::test]
-    async fn active_timer_motion_refreshes_the_deadline_without_duplicate_on_commands() {
-        let state = test_automation_state();
-        let previous_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        {
-            let mut s = state.lock().await;
-            s.lights_off_at = Some(previous_deadline);
-            s.illuminance.insert("landing_motion".to_string(), 10.0);
+    impl LightingFixture {
+        fn new() -> Self {
+            let app = test_app_state(dead_test_pg());
+            let rx = app.cmd_tx.subscribe();
+            Self { app, rx }
         }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
-        handle_z2m_message(
-            r#"{"topic":"landing_motion","payload":{"occupancy":true,"illuminance":10.0}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        let refreshed_deadline = s.lights_off_at.expect("timer should stay armed");
-        assert!(refreshed_deadline > previous_deadline);
-    }
-
-    #[tokio::test]
-    async fn bright_motion_only_refreshes_cached_lux_and_does_not_switch_lights() {
-        let state = test_automation_state();
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"landing_motion","payload":{"occupancy":true,"illuminance":30.0}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert_eq!(s.illuminance.get("landing_motion"), Some(&30.0));
-    }
-
-    #[tokio::test]
-    async fn occupancy_false_refreshes_cached_lux_without_switching_lights() {
-        let state = test_automation_state();
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"landing_motion","payload":{"occupancy":false,"illuminance":7.5}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert_eq!(s.illuminance.get("landing_motion"), Some(&7.5));
-        drop(s);
-
-        let zs = z2m_state.lock().await;
-        assert_eq!(
-            zs.get("landing_motion"),
-            Some(&serde_json::json!({"occupancy": false, "illuminance": 7.5}))
-        );
-    }
-
-    #[tokio::test]
-    async fn illuminance_only_reports_refresh_lux_without_switching_lights() {
-        let state = test_automation_state();
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"hall_motion","payload":{"illuminance":11.0}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert_eq!(s.illuminance.get("hall_motion"), Some(&11.0));
-        drop(s);
-
-        let zs = z2m_state.lock().await;
-        assert_eq!(
-            zs.get("hall_motion"),
-            Some(&serde_json::json!({"illuminance": 11.0}))
-        );
-    }
-
-    #[tokio::test]
-    async fn non_boolean_occupancy_refreshes_lux_without_switching_lights() {
-        let state = test_automation_state();
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"hall_motion","payload":{"occupancy":"true","illuminance":2.5}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert_eq!(s.illuminance.get("hall_motion"), Some(&2.5));
-        drop(s);
-
-        let zs = z2m_state.lock().await;
-        assert_eq!(
-            zs.get("hall_motion"),
-            Some(&serde_json::json!({"occupancy": "true", "illuminance": 2.5}))
-        );
-    }
-
-    #[tokio::test]
-    async fn active_timer_motion_keeps_the_pre_light_lux_sample() {
-        let state = test_automation_state();
-        {
-            let mut s = state.lock().await;
-            s.lights_off_at = Some(tokio::time::Instant::now() + OFF_DELAY);
-            s.illuminance.insert("landing_motion".to_string(), 9.0);
-        }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"landing_motion","payload":{"occupancy":true,"illuminance":30.0}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_some());
-        assert_eq!(s.illuminance.get("landing_motion"), Some(&9.0));
-    }
-
-    #[tokio::test]
-    async fn manual_off_cancels_timer_and_suppresses_retriggering() {
-        let state = test_automation_state();
-        {
-            let mut s = state.lock().await;
-            s.lights_off_at = Some(tokio::time::Instant::now() + OFF_DELAY);
-        }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"hall","payload":{"state":"OFF"}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert!(s.suppressed_until.is_some());
-    }
-
-    #[tokio::test]
-    async fn early_off_after_automation_on_is_ignored_and_retried() {
-        let state = test_automation_state();
-        {
-            let mut s = state.lock().await;
-            s.lights_off_at = Some(tokio::time::Instant::now() + OFF_DELAY);
-            s.ignore_off_until.insert(
-                "landing".to_string(),
-                tokio::time::Instant::now() + OFF_REPORT_GRACE,
+        async fn report(&self, topic: &str, payload: serde_json::Value) {
+            let report = serde_json::json!({"topic": topic, "payload": payload});
+            assert!(
+                handle_z2m_message(
+                    &report.to_string(),
+                    &self.app.automation,
+                    &self.app.cmd_tx,
+                    &self.app.z2m_state,
+                )
+                .await
             );
         }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
-        handle_z2m_message(
-            r#"{"topic":"landing","payload":{"state":"OFF"}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        let retry = cmd_rx
-            .try_recv()
-            .expect("early OFF should trigger an ON retry");
-        assert_eq!(retry.topic, "landing/set");
-        assert_eq!(retry.payload, serde_json::json!({"state": "ON"}));
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_some());
-        assert!(s.suppressed_until.is_none());
-    }
-
-    #[tokio::test]
-    async fn motion_light_off_while_timer_is_idle_does_not_suppress_automation() {
-        let state = test_automation_state();
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
-
-        handle_z2m_message(
-            r#"{"topic":"hall","payload":{"state":"OFF"}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert!(s.suppressed_until.is_none());
-        drop(s);
-
-        let zs = z2m_state.lock().await;
-        assert_eq!(zs.get("hall"), Some(&serde_json::json!({"state": "OFF"})));
-    }
-
-    #[tokio::test]
-    async fn non_motion_light_off_does_not_suppress_automation() {
-        let state = test_automation_state();
-        let original_deadline = tokio::time::Instant::now() + OFF_DELAY;
-        {
-            let mut s = state.lock().await;
-            s.lights_off_at = Some(original_deadline);
+        async fn relay(&self, light: &str, power: &str) {
+            self.report(light, serde_json::json!({"state": power}))
+                .await;
         }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
-        handle_z2m_message(
-            r#"{"topic":"top_landing","payload":{"state":"OFF"}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert_eq!(s.lights_off_at, Some(original_deadline));
-        assert!(s.suppressed_until.is_none());
-        drop(s);
-
-        let zs = z2m_state.lock().await;
-        assert_eq!(
-            zs.get("top_landing"),
-            Some(&serde_json::json!({"state": "OFF"}))
-        );
-    }
-
-    #[tokio::test]
-    async fn motion_light_on_does_not_suppress_automation() {
-        let state = test_automation_state();
-        let original_deadline = tokio::time::Instant::now() + OFF_DELAY;
-        {
-            let mut s = state.lock().await;
-            s.lights_off_at = Some(original_deadline);
+        async fn motion(&self, sensor: &str, lux: f64) {
+            self.report(
+                sensor,
+                serde_json::json!({"occupancy": true, "illuminance": lux}),
+            )
+            .await;
         }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
-        handle_z2m_message(
-            r#"{"topic":"hall","payload":{"state":"ON"}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert_eq!(s.lights_off_at, Some(original_deadline));
-        assert!(s.suppressed_until.is_none());
-        drop(s);
-
-        let zs = z2m_state.lock().await;
-        assert_eq!(zs.get("hall"), Some(&serde_json::json!({"state": "ON"})));
-    }
-
-    #[tokio::test]
-    async fn active_suppression_blocks_dark_motion_retriggering() {
-        let state = test_automation_state();
-        {
-            let mut s = state.lock().await;
-            s.suppressed_until = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+        async fn motion_pair(&mut self) {
+            self.relay("landing", "OFF").await;
+            self.relay("hall", "OFF").await;
+            self.motion("hall_motion", 10.0).await;
+            self.expect(&[("landing", "ON"), ("hall", "ON")]);
+            self.relay("landing", "ON").await;
+            self.relay("hall", "ON").await;
         }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
-        handle_z2m_message(
-            r#"{"topic":"landing_motion","payload":{"occupancy":true,"illuminance":10.0}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.suppressed_until.is_some());
-        assert!(s.lights_off_at.is_none());
-    }
-
-    #[tokio::test]
-    async fn expired_suppression_is_cleared_before_fresh_dark_motion_trigger() {
-        let state = test_automation_state();
-        {
-            let mut s = state.lock().await;
-            s.suppressed_until = Some(tokio::time::Instant::now() - Duration::from_secs(1));
+        async fn tick(&self) {
+            self.app
+                .automation
+                .lock()
+                .await
+                .tick(tokio::time::Instant::now(), &mut |name, power| {
+                    send_light(&self.app.cmd_tx, name, power)
+                });
         }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
-        handle_z2m_message(
-            r#"{"topic":"landing_motion","payload":{"occupancy":true,"illuminance":10.0}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        assert_eq!(
-            cmd_rx.try_recv().expect("first ON command").topic,
-            "landing/set"
-        );
-        assert_eq!(
-            cmd_rx.try_recv().expect("second ON command").topic,
-            "hall/set"
-        );
-
-        let s = state.lock().await;
-        assert!(s.suppressed_until.is_none());
-        assert!(s.lights_off_at.is_some());
+        fn expect(&mut self, commands: &[(&str, &str)]) {
+            for &(light, power) in commands {
+                let command = self.rx.try_recv().expect("missing lighting command");
+                assert_eq!(command.topic, format!("{light}/set"));
+                assert_eq!(command.payload, serde_json::json!({"state": power}));
+            }
+            assert!(matches!(
+                self.rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn timer_expiry_at_the_exact_deadline_turns_both_lights_off_once() {
-        let state = test_automation_state();
-        {
-            let mut s = state.lock().await;
-            s.lights_off_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+    async fn either_dark_sensor_turns_on_both_lights_including_at_threshold() {
+        for sensor in ["hall_motion", "landing_motion"] {
+            let mut fixtures = LightingFixture::new();
+            fixtures.motion(sensor, 35.0).await;
+            fixtures.expect(&[("landing", "ON"), ("hall", "ON")]);
         }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
+    }
 
-        let timer_task = tokio::spawn(timer_loop(state.clone(), cmd_tx));
-        tokio::task::yield_now().await;
+    #[tokio::test(start_paused = true)]
+    async fn idle_motion_needs_boolean_occupancy_and_a_dark_reading_from_that_sensor() {
+        let mut f = LightingFixture::new();
+        f.report("hall_motion", serde_json::json!({"occupancy": true}))
+            .await;
+        f.motion("hall_motion", 35.1).await;
+        f.motion("landing_motion", -1.0).await;
+        f.report(
+            "hall_motion",
+            serde_json::json!({"occupancy": false, "illuminance": 6.0}),
+        )
+        .await;
+        f.report(
+            "hall_motion",
+            serde_json::json!({"occupancy": "true", "illuminance": 7.0}),
+        )
+        .await;
+        f.report("hall_motion", serde_json::json!({"illuminance": 8.0}))
+            .await;
+        f.report("landing_motion", serde_json::json!({"occupancy": true}))
+            .await;
+        f.expect(&[]);
+        f.report("hall_motion", serde_json::json!({"occupancy": true}))
+            .await;
+        f.expect(&[("landing", "ON"), ("hall", "ON")]);
+        assert_eq!(
+            f.app.z2m_state.lock().await.get("hall_motion"),
+            Some(&serde_json::json!({"occupancy": true}))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn previously_skipped_34_lux_motion_starts_both_lights() {
+        let mut f = LightingFixture::new();
+        f.relay("landing", "OFF").await;
+        f.relay("hall", "OFF").await;
+        f.motion("hall_motion", 34.0).await;
+        f.expect(&[("landing", "ON"), ("hall", "ON")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn motion_from_the_other_sensor_extends_the_shared_timeout_without_flicker() {
+        use crate::lighting::OFF_DELAY;
+        let mut f = LightingFixture::new();
+        f.motion_pair().await;
+        tokio::time::advance(OFF_DELAY - Duration::from_secs(1)).await;
+        f.motion("landing_motion", 100.0).await;
+        f.expect(&[]);
         tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-
-        assert_eq!(
-            cmd_rx.try_recv().expect("first OFF command").topic,
-            "landing/set"
-        );
-        assert_eq!(
-            cmd_rx.try_recv().expect("second OFF command").topic,
-            "hall/set"
-        );
-        assert!(cmd_rx.try_recv().is_err());
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert!(s.suppressed_until.is_none());
-        drop(s);
-
-        timer_task.abort();
-        let _ = timer_task.await;
+        f.tick().await;
+        f.expect(&[]);
+        tokio::time::advance(OFF_DELAY - Duration::from_secs(1)).await;
+        f.tick().await;
+        f.expect(&[("landing", "OFF"), ("hall", "OFF")]);
+        f.tick().await;
+        f.expect(&[]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_timer_loop_publishes_nothing() {
-        let state = test_automation_state();
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-
-        let timer_task = tokio::spawn(timer_loop(state.clone(), cmd_tx));
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(3)).await;
-        tokio::task::yield_now().await;
-
-        assert!(cmd_rx.try_recv().is_err());
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert!(s.suppressed_until.is_none());
-        drop(s);
-
-        timer_task.abort();
-        let _ = timer_task.await;
+    async fn fresh_dark_motion_can_start_the_pair_with_one_lamp_already_on_at_boot() {
+        let mut f = LightingFixture::new();
+        f.relay("hall", "ON").await;
+        f.relay("landing", "OFF").await;
+        f.motion("landing_motion", 45.0).await;
+        f.expect(&[]);
+        f.motion("landing_motion", 34.0).await;
+        f.expect(&[("landing", "ON"), ("hall", "ON")]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn timer_expiry_off_does_not_create_manual_suppression() {
-        let state = test_automation_state();
-        {
-            let mut s = state.lock().await;
-            s.lights_off_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
-        }
-        let (cmd_tx, mut cmd_rx) = broadcast::channel(8);
-        let z2m_state = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    async fn manual_lamp_light_does_not_replace_the_dark_ambient_sample() {
+        let mut f = LightingFixture::new();
+        f.relay("hall", "OFF").await;
+        f.report("hall_motion", serde_json::json!({"illuminance": 6.0}))
+            .await;
+        f.relay("hall", "ON").await;
+        f.motion("hall_motion", 100.0).await;
+        f.expect(&[("landing", "ON")]);
+    }
 
-        let timer_task = tokio::spawn(timer_loop(state.clone(), cmd_tx.clone()));
+    #[tokio::test(start_paused = true)]
+    async fn wall_off_does_not_strand_the_other_light_or_restart_without_motion() {
+        use crate::lighting::OFF_DELAY;
+        let mut f = LightingFixture::new();
+        f.motion_pair().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        f.relay("hall", "OFF").await;
+        f.expect(&[]);
+        tokio::time::advance(OFF_DELAY - Duration::from_secs(30)).await;
+        f.tick().await;
+        f.expect(&[("landing", "OFF")]);
+        f.relay("landing", "OFF").await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        f.tick().await;
+        f.expect(&[]);
+        f.motion("landing_motion", 10.0).await;
+        f.expect(&[("landing", "ON"), ("hall", "ON")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_off_rejoins_only_if_the_shared_motion_window_is_still_active() {
+        use crate::lighting::OFF_DELAY;
+        let mut f = LightingFixture::new();
+        f.motion_pair().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        f.relay("hall", "OFF").await;
+        tokio::time::advance(OFF_DELAY - Duration::from_secs(31)).await;
+        f.relay("hall", "OFF").await;
+        f.motion("landing_motion", 100.0).await;
+        f.expect(&[]);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        f.tick().await;
+        f.expect(&[]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        f.tick().await;
+        f.expect(&[("hall", "ON")]);
+        f.relay("hall", "ON").await;
+        tokio::time::advance(OFF_DELAY - Duration::from_secs(31)).await;
+        f.tick().await;
+        f.expect(&[("landing", "OFF"), ("hall", "OFF")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_on_times_out_and_duplicate_reports_do_not_extend_it() {
+        use crate::lighting::OFF_DELAY;
+        let mut f = LightingFixture::new();
+        f.relay("landing", "OFF").await;
+        f.relay("landing", "ON").await;
+        f.expect(&[]);
+        tokio::time::advance(OFF_DELAY - Duration::from_secs(1)).await;
+        f.relay("landing", "ON").await;
+        f.tick().await;
+        f.expect(&[]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        f.tick().await;
+        f.expect(&[("landing", "OFF")]);
+        f.relay("landing", "OFF").await;
+        f.motion("hall_motion", 10.0).await;
+        f.expect(&[("landing", "ON"), ("hall", "ON")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_on_gets_its_own_timeout_even_if_automation_already_turned_it_on() {
+        use crate::lighting::OFF_DELAY;
+        let mut f = LightingFixture::new();
+        f.motion_pair().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let Json(result) = api_light_on(State(f.app.clone()), Path("hall".into())).await;
+        assert_eq!(result["state"], "ON");
+        f.expect(&[("hall", "ON")]);
+        f.relay("hall", "ON").await;
+        tokio::time::advance(OFF_DELAY - Duration::from_secs(60)).await;
+        f.tick().await;
+        f.expect(&[("landing", "OFF")]);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        f.tick().await;
+        f.expect(&[("hall", "OFF")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_off_takes_precedence_during_the_automatic_on_guard() {
+        let mut f = LightingFixture::new();
+        f.motion_pair().await;
+        let Json(result) = api_light_toggle(State(f.app.clone()), Path("hall".into())).await;
+        assert_eq!(result["state"], "OFF");
+        f.expect(&[("hall", "OFF")]);
+        f.relay("hall", "OFF").await;
+        f.relay("hall", "ON").await;
+        f.motion("landing_motion", 100.0).await;
+        f.expect(&[]);
+        let Json(result) = api_lights_state(State(f.app.clone())).await;
+        assert_eq!(result["lights"]["hall"]["on"], false);
+        assert_eq!(result["lights"]["landing"]["on"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_off_is_retried_once_and_does_not_replace_a_confirmed_on() {
+        use crate::lighting::{OFF_DELAY, REPORT_GRACE};
+        let mut f = LightingFixture::new();
+        f.motion_pair().await;
+        f.relay("landing", "OFF").await;
+        f.relay("landing", "OFF").await;
+        f.expect(&[("landing", "ON")]);
+        let Json(result) = api_lights_state(State(f.app.clone())).await;
+        assert_eq!(result["lights"]["landing"]["on"], true);
+        tokio::time::advance(REPORT_GRACE).await;
+        f.relay("landing", "OFF").await;
+        f.expect(&[]);
+        tokio::time::advance(OFF_DELAY - REPORT_GRACE).await;
+        f.tick().await;
+        f.expect(&[("hall", "OFF")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_snapshots_do_not_invent_manual_actions_and_motion_repairs_a_missed_on() {
+        use crate::lighting::OFF_DELAY;
+        let mut f = LightingFixture::new();
+        f.motion_pair().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        f.app.automation.lock().await.begin_connection();
+        f.relay("hall", "OFF").await;
+        f.relay("landing", "ON").await;
+        f.expect(&[]);
+        f.motion("landing_motion", 100.0).await;
+        f.expect(&[("hall", "ON")]);
+        f.relay("hall", "ON").await;
+        tokio::time::advance(OFF_DELAY).await;
+        f.tick().await;
+        f.expect(&[("landing", "OFF"), ("hall", "OFF")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_and_partial_light_reports_do_not_create_manual_actions_or_lose_state() {
+        use crate::lighting::OFF_DELAY;
+        let mut f = LightingFixture::new();
+        f.relay("hall", "ON").await;
+        f.report(
+            "hall",
+            serde_json::json!({"state": "unknown", "linkquality": 100}),
+        )
+        .await;
+        f.relay("top_landing", "ON").await;
+        f.relay("top_landing", "OFF").await;
+        tokio::time::advance(OFF_DELAY).await;
+        f.tick().await;
+        f.expect(&[]);
+        let Json(result) = api_lights_state(State(f.app.clone())).await;
+        assert_eq!(result["lights"]["hall"]["on"], true);
+        assert_eq!(result["lights"]["top_landing"]["on"], false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn actual_timer_loop_sends_both_offs_once_at_the_exact_deadline() {
+        use crate::lighting::OFF_DELAY;
+        let mut f = LightingFixture::new();
+        let timer = tokio::spawn(timer_loop(f.app.automation.clone(), f.app.cmd_tx.clone()));
         tokio::task::yield_now().await;
+        f.expect(&[]);
+        f.motion_pair().await;
+        tokio::time::advance(OFF_DELAY).await;
+        tokio::task::yield_now().await;
+        f.expect(&[("landing", "OFF"), ("hall", "OFF")]);
+        f.relay("landing", "OFF").await;
+        f.relay("hall", "OFF").await;
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
-
-        assert_eq!(
-            cmd_rx.try_recv().expect("first OFF command").topic,
-            "landing/set"
-        );
-        assert_eq!(
-            cmd_rx.try_recv().expect("second OFF command").topic,
-            "hall/set"
-        );
-        assert!(cmd_rx.try_recv().is_err());
-
-        {
-            let s = state.lock().await;
-            assert!(s.lights_off_at.is_none());
-            assert!(s.suppressed_until.is_none());
-        }
-
-        handle_z2m_message(
-            r#"{"topic":"hall","payload":{"state":"OFF"}}"#,
-            &state,
-            &cmd_tx,
-            &z2m_state,
-        )
-        .await;
-
-        let s = state.lock().await;
-        assert!(s.lights_off_at.is_none());
-        assert!(s.suppressed_until.is_none());
-
-        timer_task.abort();
-        let _ = timer_task.await;
+        f.expect(&[]);
+        f.motion("hall_motion", 10.0).await;
+        f.expect(&[("landing", "ON"), ("hall", "ON")]);
+        timer.abort();
     }
 
     mod prop {

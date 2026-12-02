@@ -1,6 +1,6 @@
 # Plan
 
-Open operational work for z2m-hub. Last data review: **2026-11-27 08:10 UTC**. Earlier reviews are in [Reviews](reviews.md).
+Open operational work for z2m-hub. Last aggregate review: **2026-11-27 08:10 UTC**. The [focused lighting review](reviews.md#hall-and-landing-switch-review-2026-12-02) covers newer switch and motion data.
 
 ## Latest Data Review
 
@@ -30,17 +30,11 @@ Current statuses and the next checks supported by this review.
 
 Production reads and writes continued through the review. The migration remains complete; track missing telemetry and failed connections under the availability item below.
 
-### Operational / Monitor: Motion Lighting Automation
+### Deployed / Monitor: Shared motion timer and per-light manual overrides
 
-When receiving motion, the controller applied lux gating (6,976 bright skips), reset active timers (3,029 times) and expired them.
+The old controller could strand one light on when the other reported OFF, because it cancelled their shared timer. The revised [lighting rules](automations.md#motion-lighting-automation) keep the shared timeout and give each light its own five-minute manual override. Trial 35 lx because the [switch review](reviews.md#hall-and-landing-switch-review-2026-12-02) found credible missed starts at 25–34 lx. The early false-OFF guard still applies; state feedback alone cannot prove that a person acted.
 
-On November 28, hall (06:20 UTC) and landing (07:41 UTC) each triggered a dark-motion cycle. Both relays reported ON then OFF five minutes after the last motion. This verifies the battery-powered sensors and lighting rule before the evening release; it is not a disconnect/recovery test.
-
-### Complete / Monitor: Distinguish False Zigbee OFF Reports from Manual Override
-
-The deployed guard retried early OFF reports and kept the timer armed, as shown by the paired ON/retry/expiry events above.
-
-Four later suppressions fell between 2.33s and 2.59s after ON; the journal cannot distinguish a delayed state report from a genuine override. Monitor those cases rather than assuming every later OFF is manual.
+The revised hub was [deployed on 2 December](reviews.md#hall-and-landing-motion-release-check-2026-12-02). Verify the **physical lamps** during household use: dark motion from each sensor turns on both; motion from the other sensor delays both switch-offs; manual OFF leaves that lamp off without stranding the other; manual ON times out; `top_landing` remains independent. Check wall switches and dashboard actions. Monitor for fewer unexplained ON transitions near motion skips and for early OFFs after newly eligible 16–35 lx starts. The release verified the running binary and live bridge connection, not a complete physical switching cycle.
 
 ### Monitor: Verify Silent-Connection Recovery
 

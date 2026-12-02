@@ -25,7 +25,7 @@ The runtime shares mutable state across loops through a small number of mutex-pr
 
 Key shared state is:
 
-- `AutomationState` for `lights_off_at`, `suppressed_until`, and cached illuminance
+- [`AutomationState`](../src/lighting.rs) for the shared motion deadline, each relay’s manual override and command feedback, and cached ambient illuminance
 - `DhwState` for remaining litres, charge tracking, and cached temperatures
 - `z2m_state` as a topic → payload cache for retained device state
 - `broadcast::Sender<Z2mMessage>` as the command bus from APIs and automations to the WebSocket writer
@@ -54,7 +54,7 @@ HTTP handlers and automation logic both publish `Z2mMessage` values onto the sam
 
 Retained and live Zigbee device payloads are cached centrally so the dashboard can make immediate decisions.
 
-The service stores any non-bridge topic without a slash into `z2m_state`. The light APIs read this cache to decide current state, which is why the app depends on Zigbee2MQTT replaying retained state when the WebSocket connects.
+The service caches nonempty device topics without a slash in `z2m_state`. A partial light report preserves the latest usable ON/OFF value; a contradictory report inside the command guard does not replace it. The light APIs read this cache rather than reporting an outbound command as confirmed.
 
 ## Heating integration boundary
 

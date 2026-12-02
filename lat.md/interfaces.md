@@ -24,7 +24,7 @@ Key endpoints are:
 - `GET /api/lights` plus `POST /api/lights/{name}/{on|off|toggle}` for light state and commands
 - `GET/POST /api/heating/...` for proxy calls to heating-mvp
 
-A successful light command returns the intended state, not a delivery receipt. When the WebSocket is disconnected the broadcast channel can have no receiver. The hub still reports success and does not queue the command for reconnection. A subsequent state read uses the last device report; absent or unrecognised state reads as OFF.
+A successful light command returns the intended state, not a delivery receipt. A hall or landing command accepted by the command bus starts a five-minute override for that light; `top_landing` has no automatic timeout. With no WebSocket receiver, the hub still reports the intended state but starts no override and does not queue the command. A subsequent state read uses the latest usable device report, not the intended state. If none has been received, it reads as OFF. See [manual switches](automations.md#manual-switches).
 
 `GET /api/hot-water` returns a numeric `remaining_litres` (including a genuine zero) only for a known balance with a fresh usable meter. A brief loss of charge/storage telemetry blocks heat credit, not measured draw debits. A measured restart range has NULL `remaining_litres` and a display-only `remaining_litres_range: {min, max}`; without a supported range both are null. In both cases `charge_state` is `"unknown"` and `effective_t1`, `t1` and `crossover_achieved` are null. `multical_stale`, `storage_unavailable` and `charge_status_unavailable` independently describe the inputs; `hwc_storage` and the last observed Multical timestamp remain available when measured. The phone preserves a range rather than inventing a point.
 

@@ -92,115 +92,43 @@ Tests: `tests::prop::standby_decay_t1_never_increases`
 
 ## Motion lighting automation
 
-These specs cover the shared-timer hall and landing motion automation described in the automation docs.
+These tests exercise the [hall and landing rules](automations.md#motion-lighting-automation) by injecting Zigbee reports and checking outbound commands and dashboard state. Timeout tests use Tokio’s paused clock.
 
-### Dark motion turns on both motion lights and arms the timer
+### Either dark motion sensor triggers both lights
 
-A dark occupancy event from either motion sensor must turn on both motion-linked lights, schedule the shared off timer, and cache the device payload for dashboard reads.
+Either sensor can start the pair at the inclusive 35 lx threshold. A recorded miss at 34 lx now starts both lights. No usable reading, a bright reading, or non-boolean occupancy must not start it. Lux-only reports can supply the measurement for a subsequent motion report from that sensor. If a relay is already ON at startup, a fresh dark reading can still establish darkness; a reading above the cut-off cannot.
 
-Tests: `tests::dark_motion_turns_on_both_motion_lights_and_arms_timer`
+Tests: `tests::either_dark_sensor_turns_on_both_lights_including_at_threshold`, `tests::idle_motion_needs_boolean_occupancy_and_a_dark_reading_from_that_sensor`, `tests::previously_skipped_34_lux_motion_starts_both_lights`, `tests::fresh_dark_motion_can_start_the_pair_with_one_lamp_already_on_at_boot`
 
-### Motion at the darkness threshold still triggers the lights
+### Motion keeps both lights on without flicker
 
-The darkness gate is inclusive at the configured threshold, so a sensor report exactly on the limit must still activate the motion lights.
+An occupied report from the other sensor extends the shared deadline even when the lit area reads bright. The hub must not send another ON to a confirmed lamp or an early OFF at the old deadline. The timer turns the pair off once, and OFF acknowledgements do not start manual overrides.
 
-Tests: `tests::motion_at_darkness_threshold_still_triggers_lights`
+Tests: `tests::motion_from_the_other_sensor_extends_the_shared_timeout_without_flicker`, `tests::actual_timer_loop_sends_both_offs_once_at_the_exact_deadline`
 
-### Motion during an active timer refreshes the deadline
+### Manual off preserves the other light and its timer
 
-When either motion sensor fires while the shared timer is already active, the automation must extend the off deadline instead of sending duplicate ON commands or leaving the old expiry in place.
+An unexpected wall OFF preserves the sibling's auto-off and starts a five-minute OFF override only on the switched light. Duplicate OFF reports do not extend it. At expiry the switched lamp only rejoins if the shared motion window is still active.
 
-Tests: `tests::active_timer_motion_refreshes_the_deadline_without_duplicate_on_commands`
+Tests: `tests::wall_off_does_not_strand_the_other_light_or_restart_without_motion`, `tests::a_manual_off_rejoins_only_if_the_shared_motion_window_is_still_active`
 
-### Bright motion only refreshes cached lux and does not switch lights
+### Manual on has its own timeout
 
-A bright occupancy event must update cached illuminance while the timer is idle but avoid turning the motion lights on.
+A wall ON without active motion times out after five minutes even if state is repeated. An explicit dashboard ON starts the same override even if the light was already on under automation. Light from a manually switched lamp must not replace the cached ambient reading.
 
-Tests: `tests::bright_motion_only_refreshes_cached_lux_and_does_not_switch_lights`
+Tests: `tests::a_wall_on_times_out_and_duplicate_reports_do_not_extend_it`, `tests::dashboard_on_gets_its_own_timeout_even_if_automation_already_turned_it_on`, `tests::manual_lamp_light_does_not_replace_the_dark_ambient_sample`
 
-### Occupancy false refreshes cached lux without switching lights
+### Command feedback cannot overwrite a recent action
 
-A motion-sensor report with `occupancy = false` may still refresh cached illuminance while the timer is idle, but it must not arm the shared timer or switch the motion lights on.
+A genuine dashboard OFF takes precedence immediately, even inside the automatic ON guard. An early OFF report after automatic ON can request only one retry and must not undo a confirmed ON on the dashboard. A changed OFF outside the guard can start a manual override.
 
-Tests: `tests::occupancy_false_refreshes_cached_lux_without_switching_lights`
+Tests: `tests::dashboard_off_takes_precedence_during_the_automatic_on_guard`, `tests::early_off_is_retried_once_and_does_not_replace_a_confirmed_on`
 
-### Illuminance-only reports refresh lux without switching lights
+### Retained and partial reports do not invent a manual action
 
-A motion-sensor payload that carries only illuminance must update the cached lux sample while the timer is idle, but it must not be treated as motion or arm the shared timer.
+First relay reports establish state without starting a manual timeout; partial reports cannot clear a usable ON/OFF. The dashboard-only top landing has no motion or manual timeout. On reconnect, a subsequent motion report can repair a missed ON without resending it to the confirmed sibling.
 
-Tests: `tests::illuminance_only_reports_refresh_lux_without_switching_lights`
-
-### Non boolean occupancy refreshes lux without switching lights
-
-If a motion-sensor payload carries an illuminance value but its `occupancy` field is not a JSON boolean, z2m-hub must still refresh the idle lux cache but must not treat that malformed occupancy value as motion or arm the timer.
-
-Tests: `tests::non_boolean_occupancy_refreshes_lux_without_switching_lights`
-
-### Active timer motion keeps the pre light lux sample
-
-While the shared timer is active, new motion reports must not overwrite the cached illuminance sample because that lux is contaminated by the automation's own light output.
-
-Tests: `tests::active_timer_motion_keeps_the_pre_light_lux_sample`
-
-### Manual off cancels the timer and suppresses retriggering
-
-When a motion-linked light reports `OFF` during an active timer, the automation must clear the timer and suppress fresh motion triggers for one timeout window.
-
-Tests: `tests::manual_off_cancels_timer_and_suppresses_retriggering`
-
-### Early OFF after automation ON is ignored and retried
-
-An `OFF` report that arrives immediately after the automation sends an `ON` command is treated as stale or failed Zigbee feedback, so the timer stays armed, suppression is not set, and the affected light receives an ON retry.
-
-Tests: `tests::early_off_after_automation_on_is_ignored_and_retried`
-
-### Motion light off while timer is idle does not suppress automation
-
-A motion-linked light reporting `OFF` with no active timer must not arm manual-override suppression, because idle OFF confirmations are not evidence that the automation is currently being cancelled.
-
-Tests: `tests::motion_light_off_while_timer_is_idle_does_not_suppress_automation`
-
-### Non motion light off does not suppress automation
-
-A dashboard-only light such as `top_landing` must not cancel the motion timer or create suppression when it reports `OFF`, because it is outside the motion-light automation set.
-
-Tests: `tests::non_motion_light_off_does_not_suppress_automation`
-
-### Motion light ON does not suppress automation
-
-A motion-linked light state report of `ON` must not cancel the shared timer or create suppression, because only an explicit `OFF` is treated as a manual override.
-
-Tests: `tests::motion_light_on_does_not_suppress_automation`
-
-### Active suppression blocks dark motion retriggering
-
-While suppression is still active, dark occupancy events must not turn the motion lights back on.
-
-Tests: `tests::active_suppression_blocks_dark_motion_retriggering`
-
-### Expired suppression is cleared before a fresh dark motion trigger
-
-Once the suppression deadline has passed, the next dark occupancy event must clear the stale suppression marker and behave like a normal trigger again.
-
-Tests: `tests::expired_suppression_is_cleared_before_fresh_dark_motion_trigger`
-
-### Timer expiry at the exact deadline turns both lights off once
-
-When `Instant::now()` reaches `lights_off_at` exactly, the timer loop must treat that equality as expiry, clear the timer, and publish one OFF command for each motion light.
-
-Tests: `tests::timer_expiry_at_the_exact_deadline_turns_both_lights_off_once`
-
-### Idle timer loop publishes nothing
-
-When no shared off deadline is armed, timer-loop ticks must not publish OFF commands or invent suppression state.
-
-Tests: `tests::idle_timer_loop_publishes_nothing`
-
-### Timer expiry off does not create manual suppression
-
-When the shared timer expires, the timer loop must clear `lights_off_at` before publishing OFF commands so the later Zigbee OFF confirmations are not mistaken for a user manual override and do not arm suppression.
-
-Tests: `tests::timer_expiry_off_does_not_create_manual_suppression`
+Tests: `tests::initial_and_partial_light_reports_do_not_create_manual_actions_or_lose_state`, `tests::reconnect_snapshots_do_not_invent_manual_actions_and_motion_repairs_a_missed_on`
 
 ## Zigbee stream recovery
 

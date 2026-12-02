@@ -2,6 +2,22 @@
 
 Dated release checks and superseded production data reviews live here. Their results apply to the builds and observation windows named, not to the current plant. [Plan](plan.md) owns the operational queue and latest aggregate review.
 
+## Hall and landing switch review: 2026-12-02
+
+Compared the `z2m-hub` journal and archived Zigbee relay reports from **27 November 08:10 UTC to 2 December 15:39 UTC**. Repeated states do not count as transitions. The relay archive uses 10-second timestamps and does not record who acted; the motion-sensor archive does not record occupancy. Motion decisions, lux and hub commands come from the journal.
+
+- **False OFF vs actual intervention:** 20 motion starts, 19 timer expiries and one shared cancellation. The cancellation followed a dashboard OFF on 29 November; its OFF report arrived about 0.42 s later. In contrast, 26 early OFF retries across 18 motion starts came 0.07–0.33 s after *automatic ON*. Retain the existing two-second guard; do not count these as human decisions. There were 57 dashboard toggles across the three lights, mostly in bursts. Their source is known, but the log does not establish the reason for each toggle.
+- **Missed-light candidates:** 11 hall/landing ON state changes had no matching hub ON within the nearby command window (25 seconds before through 12 seconds after the archive timestamp). They were near motion skips at 26–44 lx, but the archive does not establish event order inside the same bucket. In **five separate episodes**, the latest prior reports for both lamps were OFF and a skip appeared before the ON timestamp, at **25, 26, 27, 33 or 34 lx**. One episode had both relay transitions in the same bucket. These are credible switch-after-missed-motion candidates, not proof of who acted or why.
+- **Trial change:** raise 15 lx to **35 lx**, keep the five-minute timing, and separate dashboard commands from inferred wall actions in the journal. A 35 lx cut-off covers those five stronger cases. It also admits 612 of 1,444 old bright-skip *reports* by lux alone, not 612 extra on-cycles: future turn-ons and timer extensions affect later observations. The evidence does not justify increasing to 45 lx or changing the timer.
+
+## Hall and landing motion release check: 2026-12-02
+
+At **15:46:05 UTC** `pi5data` restarted only `z2m-hub`, after forced eBUS reads confirmed space-heating compressor active, pump on and automatic DHW special mode. The 220 L capacity and installed TOML stayed unchanged. The existing adaptive heating period, controller PID and recovery flags stayed unchanged.
+
+The staged and running ARM64 binary matched SHA-256 `7270270f77c4e710f08daf561762c7670c07b0de6e4a5a9e88fdaed16459eb78` (tested local lighting changes on `17c8523`). The service reconnected to Zigbee2MQTT, served the dashboard and light state, and logged a 42 lx skip against the new 35 lx cut-off on reconnect. That is a live gate check, not a fresh movement or actual lamp-response test. No test command was sent to a physical light. The 120 local Rust tests, browser regression and ARM64 build passed.
+
+Verified prior binary: `/var/backups/z2m-hub/20261202T154604Z-hall-landing.UswVDlCa/z2m-hub`.
+
 ## Household dashboard and draw history release check: 2026-11-30
 
 At 12:38:31 UTC the guard read space-heating compressor active, pump on and DHW mode auto before restarting the hub. The ARM64 checksum matched the running process, the service was active with zero automatic restarts, and the installed TOML and 220 L calibration were unchanged. No heating, Boost or light command was issued for verification. Verified rollback binary: `/var/backups/z2m-hub/20261130T123830Z-dashboard-draw-history.G4R8ut3h/z2m-hub`.
