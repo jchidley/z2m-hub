@@ -494,7 +494,7 @@ Tests: `tests::heating_actions_call_only_trial_endpoints`
 
 ### Unconfirmed actions report failure
 
-A missing endpoint, malformed acknowledgement or transport error must not be displayed as a successful hand-back. Do not retry against the legacy toggle.
+The Rust relay must report invalid JSON as a failure without retrying. The embedded dashboard regression (`node tests/dhw-dashboard.mjs`) checks that a bare success, wrong action, incomplete read-backs or controller-reported failure cannot produce **Hand-back verified**. After ambiguity the phone polls status, not another actuator POST. A verified receipt allows the start control again.
 
 Tests: `tests::heating_handback_invalid_json_is_not_success`
 

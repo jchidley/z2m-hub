@@ -72,12 +72,11 @@ The configured full-charge estimate is **220 L** near a 45°C charge and 40°C o
 
 The April 201 L database recommendation expired; earlier November starts used the then-configured 177 L fallback. The 21:35 deployment changed the configuration, not the recommendation table or the saved remaining litres. See [Usable cylinder capacity](dhw-capacity.md) for the draw evidence and the outstanding cold-inlet comparison.
 
-### Open: Close DHW and hand-back audit regressions
+### Open: Close DHW cap audit regressions
 
-Close remaining DHW cap and heating hand-back reporting gaps with boundary-level regressions; these are open runtime fixes, not deployed changes.
+The remaining questions concern the DHW thermal cap.
 
 - Preserve the lower-probe thermal cap across intermediate meter rows; a probe-cap condition can currently be lost before the final row. Add a multi-row regression at the cap boundary.
-- Treat incomplete heating hand-back receipts as unconfirmed, not verified; cover bare success, wrong action, complete receipt, and controller-reported failure in the browser. On ambiguity, read status without resending an actuator command.
 - Decide and test intended low-flow cold-delivery behaviour before changing thermal caps; current warm-inlet calibration does not guarantee cold-inlet delivery.
 
 ### Open: Investigate PostgreSQL Connection-Error Bursts

@@ -216,11 +216,15 @@ assert.equal(text('shower-litres'), '~49 L');
 
 const baseline = {mode: 'disabled', handback_pending: false, ledger_close_pending: false};
 const action = nodes.get('heating-action');
-let handback = {ok: true};
+const receipt = {
+  ...baseline, ok: true, action: 'handed_back',
+  verified: ['Hc1HeatCurve=0.55 (verified, written)', 'Hc1MinFlowTempDesired=20 (verified)', 'Z1OpMode=auto (verified, unchanged)'],
+};
 const calls = [];
-let controller = {...baseline, mode: 'heating_trial'};
-fetch = async url => {
-  calls.push(url);
+let handback;
+let controller = {...baseline, mode: 'heating_trial', write_scope: 'heating_only'};
+fetch = async (url, options) => {
+  calls.push([options?.method || 'GET', url]);
   if (url === '/api/heating/status') return json(controller);
   assert.equal(url, '/api/heating/action/handback');
   controller = baseline;
@@ -229,19 +233,33 @@ fetch = async url => {
 await run('updateHeating()');
 assert.equal(action.dataset.state, 'on');
 assert.equal(action.textContent, 'Return to Vaillant control');
+for (handback of [
+  {ok: true},
+  {...receipt, ok: false, error: 'physical hand-back unverified'},
+  {...receipt, action: 'activated'},
+  {...receipt, handback_pending: true},
+  {...receipt, ledger_close_pending: true},
+  {...receipt, verified: receipt.verified.slice(0, 2)},
+]) {
+  calls.length = 0;
+  await run('heatingAction("handback")');
+  assert.equal(handbackMarker, '1');
+  assert.match(text('heating-result'), /Action unconfirmed/);
+  assert.equal(action.textContent, 'Return to Vaillant control');
+  await run('heatingAction("start-trial")');
+  assert.deepEqual(calls, [['POST', '/api/heating/action/handback'], ['GET', '/api/heating/status']]);
+}
+handback = receipt;
 await run('heatingAction("handback")');
-assert.equal(action.textContent, 'Return to Vaillant control');
-assert.equal(handbackMarker, '1');
-assert.match(text('heating-result'), /Action unconfirmed/);
-assert.equal(calls.filter(url => url === '/api/heating/action/handback').length, 1);
-await run('heatingAction("start-trial")');
-assert(!calls.includes('/api/heating/action/start-trial'));
-handback = {
-  ...baseline, ok: true, action: 'unchanged',
-  verified: ['Hc1HeatCurve=0.55 (verified)', 'Hc1MinFlowTempDesired=20 (verified)', 'Z1OpMode=auto (verified)'],
-};
-await run('heatingAction("handback")');
+assert.equal(text('heating-result'), 'Hand-back verified.');
 assert.equal(action.dataset.state, 'off');
 assert.equal(action.textContent, 'Start adaptive period');
 assert.equal(handbackMarker, undefined);
+
+// Rendering a passive status and declining the start confirmation must never actuate.
+drawContext.confirm = () => false;
+calls.length = 0;
+await run('updateHeating()');
+await run('heatingAction("start-trial")');
+assert.deepEqual(calls, [['GET', '/api/heating/status']]);
 console.log('DHW dashboard: London summer time, newest-first draws, stale history and guarded heating hand-back passed');

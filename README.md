@@ -15,7 +15,7 @@ For a local build check, run `cargo check --locked` from the repository root in 
 - **DHW boost**: One tap requests a charge cycle from the heat pump via eBUS.
 - **Light toggles**: The dashboard controls hall, landing, and top landing switches.
 - **Room comfort**: Household members can record how a room felt; this is feedback, not a thermostat setting.
-- **Space heating**: The dashboard forwards preview, trial-start and hand-back requests to the separate controller. The VRC 700 still controls the heat pump.
+- **Space heating**: While home to supervise, use **Start adaptive period**. To stop, use **Return to Vaillant control** on this dashboard and wait for **Hand-back verified**. No wall-panel change is needed. If an action is unconfirmed, check the controller and its settings before trying again. Hot-water scheduling stays with Vaillant. See [heating controls and verification](lat.md/interfaces.md#heating-mvp-proxy).
 
 ## Documentation
 

@@ -80,7 +80,9 @@ Heating mode changes are delegated to a separate service rather than implemented
 
 The start confirmation is in the phone UI, not a server-side interlock. The hub does not retry against an old mode or kill route. HTTP success alone does not verify settings or heat delivery.
 
-The dashboard offers **Start adaptive period** when inactive and **Return to Vaillant control** when adaptive heating is active. Preview remains an API action, not a household button. An unconfirmed return must not be presented as a verified hand-back: a bare `{"ok":true}` carries no settings read-backs. See [Unconfirmed actions report failure](tests.md#unconfirmed-actions-report-failure).
+The phone has one contextual button: **Start adaptive period** for a supervised space-heating trial, or **Return to Vaillant control** to hand back. Preview is an API action, not a phone button. Neither a timer nor a comfort report ends the period; hand back before leaving the trial unsupervised. Do not switch the wall panel to Night or turn on Vaillant’s adaptive-curve feature to start.
+
+After a return, look for **Hand-back verified**. The controller checks the physical settings; the phone checks its receipt for a hand-back action, disabled mode, cleared recovery flags and all three heating-register confirmations. A bare `{"ok":true}` or a subsequent `disabled` status is not that receipt. On **Action unconfirmed**, inspect controller status, physical read-backs and the trial ledger before another action. The phone polls status; it does not automatically resend the command. See [Unconfirmed actions report failure](tests.md#unconfirmed-actions-report-failure).
 
 Room comfort is a separate observation: `POST /api/heating/feedback` relays to `/trial/feedback`. On first load the form defaults to Leather, OK and now, with no person selected and no automatic submission. The controller records receipt time separately from when the room felt that way. After a successful report the same open page retains the previous person; check the name before submitting another report.
 
