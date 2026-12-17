@@ -1,16 +1,10 @@
-# Tests
+# Test specifications
 
-This file records durable test specifications for the highest-value DHW and motion-lighting invariants in z2m-hub.
+Run `cargo test --locked` from the repository root. Keep regular tests off household services: use ephemeral loopback servers and reserve a non-listening port for connection refusal. Run `node tests/dhw-dashboard.mjs` separately for the embedded JavaScript with mocked responses.
 
-Each leaf section lists its compiled Rust test names on a `Tests:` line, in backticks separated by commas. Find names with `cargo test --locked -- --list`. The default suite checks that each name exists, including ignored database tests; this does not prove every assertion in the specification.
-
-For the embedded hot-water presentation regression, run `node tests/dhw-dashboard.mjs` from the repository root. It exercises the actual JavaScript with mocked responses, including dated ranges and zero, independent probes, London-local draw times, stale history and unconfirmed hand-back.
-
-The regular suite must not contact household actuators. eBUS and heating HTTP fixtures bind ephemeral loopback ports and pass those endpoints to the code under test. Connection-refusal tests reserve a loopback port without listening; they never assume a service port is free.
+Each leaf heading maps to registered Rust tests on its `Tests:` line. Use `cargo test --locked -- --list` to find names. The [mapping check](../src/main.rs) includes ignored tests and verifies names, not assertion coverage.
 
 ## DHW no crossover
-
-These specs cover the gap-based completion model that runs when a DHW charge ends before crossover.
 
 ### Partial credit uses the calibrated gap boundaries
 
@@ -18,15 +12,11 @@ For a witnessed warm charge ending without overlap with a draw, interpolate betw
 
 Tests: `tests::partial_credit_interpolates_but_never_claims_calibrated_full`
 
-### Remaining stays within zero and full capacity
-
-For sane configs and prior states, the no-crossover model must never produce negative litres or exceed the configured full capacity.
+### Remaining stays within zero and full capacity for valid inputs
 
 Tests: `tests::prop::no_crossover_remaining_bounded`
 
-### Larger temperature gaps never increase remaining litres
-
-With the same prior state and configuration, making the post-charge temperature gap larger must not increase the estimated remaining litres.
+### Increasing only the temperature gap cannot increase remaining litres
 
 Tests: `tests::prop::no_crossover_monotonic_in_gap`
 
@@ -52,47 +42,35 @@ Tests: `dhw_history::tests::heat_boundary_requires_a_close_explicit_non_dhw_hand
 
 ## DHW standby decay
 
-These specs cover how post-charge standby cooling adjusts effective top temperature without inventing or deleting volume.
+Cooling affects effective top temperature, not litres.
 
 ### No charge end time leaves state unchanged
 
-When there is no recorded charge end time, standby decay must be a no-op so startup and uninitialised states are not mutated accidentally.
-
 Tests: `tests::standby_decay_no_charge_end_time_is_noop`
 
-### Two hour decay cools top temperature and marks standby
-
-Two hours of standby should reduce `effective_t1` according to the configured decay rate and transition a non-charging state into standby.
+### Two hours cools the top at the configured rate and marks standby
 
 Tests: `tests::standby_decay_at_exact_two_hours_marks_standby`
 
-### Cooling below reduced temperature marks standby
-
-Once standby cooling drops below the reduced-temperature threshold, the state must become standby even if the elapsed-time rule alone would already do so later.
+### Cooling below the reduced temperature triggers standby even before two hours
 
 Tests: `tests::standby_decay_below_reduced_t1_sets_standby`
 
-### Short standby keeps full state
-
-A recent charge that is still above the reduced-temperature threshold must preserve the full state rather than switching to standby early.
+### A recent full charge above the reduced threshold stays full
 
 Tests: `tests::standby_decay_under_2h_preserves_full_state`
 
-### Decay never overwrites active charging states
-
-Neither the elapsed-time standby rule nor the reduced-temperature standby rule may overwrite active charging labels, because that would misreport a live charge as idle.
+### Neither standby rule overwrites active charging states
 
 Tests: `tests::standby_decay_does_not_override_charging_state_after_two_hours`
 
 ### Effective top temperature never rises during standby
 
-Standby decay must be monotonic: later elapsed times may keep or lower `effective_t1`, but they must never increase it.
-
 Tests: `tests::prop::standby_decay_t1_never_increases`
 
 ## Motion lighting automation
 
-These tests exercise the [hall and landing rules](automations.md#motion-lighting-automation) by injecting Zigbee reports and checking outbound commands and dashboard state. Timeout tests use Tokio’s paused clock.
+Inject reports, inspect outbound commands and dashboard state, and advance Tokio’s paused clock for [timeouts](../docs/lighting.md).
 
 ### Either dark motion sensor triggers both lights
 
@@ -132,8 +110,6 @@ Tests: `tests::initial_and_partial_light_reports_do_not_create_manual_actions_or
 
 ## Zigbee stream recovery
 
-A connected WebSocket needs fresh application events, but a quiet house does not need motion to keep the session alive.
-
 ### Quiet and stalled connected peers
 
 A fresh device event postpones the idle probe. A bridge reply keeps a quiet session connected. Without a fresh event the controller reconnects, even if Pongs still arrive, then processes motion and sends commands on the new socket.
@@ -142,215 +118,149 @@ Tests: `tests::quiet_z2m_session_probes_and_reconnects_only_without_fresh_events
 
 ## HTTP API
 
-These specs cover the lightweight handler logic that translates cached state into dashboard responses and optimistic Zigbee commands.
-
-### Light toggle uses cached ON state to send OFF
-
-When the cached Zigbee state says a light is already on, the toggle handler must publish an OFF command and return OFF in the optimistic response.
+### Toggle on a cached ON publishes and returns OFF
 
 Tests: `tests::light_toggle_uses_cached_on_state_to_send_off`
 
-### Light toggle assumes OFF when cache is missing
-
-When no retained Zigbee state exists for a known light, the toggle handler must treat it as off and optimistically send ON.
+### Toggle without cached state assumes OFF and sends ON
 
 Tests: `tests::light_toggle_assumes_off_when_cache_is_missing`
 
-### Light toggle treats malformed cached state as OFF
-
-When a known light has cached payload data but no string `state` field equal to `ON`, the toggle handler must fail safe by treating that cache entry as off and sending ON.
+### Toggle with malformed cached state assumes OFF and sends ON
 
 Tests: `tests::light_toggle_treats_malformed_cached_state_as_off`
 
 ### Unknown light commands fail without publishing Zigbee traffic
 
-Handlers for light control must reject names outside the configured light list and avoid sending any Zigbee command when they do.
-
 Tests: `tests::unknown_light_commands_fail_without_publishing`
 
-### Light on and off publish the requested state for known lights
-
-For a configured light name, the explicit on and off handlers must publish exactly one Zigbee command to `{light}/set` and return the same optimistic state in the HTTP response.
+### Explicit on and off publish once to `{light}/set` and return the intended state
 
 Tests: `tests::light_on_and_off_publish_requested_state_for_known_lights`
 
-### Lights state reports missing cache entries as off
-
-The dashboard lights-state endpoint must include every configured light and mark ones without cached state as off rather than omitting them or treating them as on.
+### List every configured light and report missing states as off
 
 Tests: `tests::lights_state_reports_missing_cache_entries_as_off`
 
-### Lights state treats malformed cached state as off
-
-If a cached light payload is present but the `state` field is missing or not the string `ON`, the dashboard lights-state response must still report that light as off.
+### Report missing or malformed state fields as off
 
 Tests: `tests::lights_state_treats_malformed_cached_state_as_off`
 
-### Hot water endpoint returns the current DHW snapshot
-
-The hot-water endpoint must mirror the in-memory DHW snapshot fields needed by the dashboard, including litres, temperatures, charge state, and crossover flag.
+### Hot water mirrors litres, temperatures, charge state and crossover
 
 Tests: `tests::hot_water_endpoint_returns_the_current_dhw_snapshot`
 
-### Hot water endpoint marks Multical-backed values unknown when telemetry is stale
+### Stale meter data
 
-If the DHW model has marked its Multical-backed inputs stale, the hot-water endpoint must expose that state instead of pretending the litres view is live.
-
-It must return `null` for Multical-derived fields such as remaining litres and top temperature, expose `multical_stale = true`, preserve still-live eBUS-backed `hwc_storage`, and carry the latest known Multical timestamp for the UI stale notice.
+Return null litres and top temperature with `multical_stale = true`. Preserve live `hwc_storage` and the last meter timestamp.
 
 Tests: `tests::hot_water_endpoint_marks_multical_values_unknown_when_telemetry_is_stale`
 
-### DHW status combines ebusd and database readings into one snapshot
+### Combined DHW status
 
-The live DHW-status endpoint must merge ebusd mode/status reads with the latest PostgreSQL `dhw_t1` reading into one dashboard JSON snapshot.
-
-The happy-path contract should be proven without needing a live database by injecting a fake PostgreSQL seam that returns a cool but valid `dhw_t1` value.
+Merge eBUS mode and status with cool but valid `dhw_t1` from an injected PostgreSQL reader.
 
 Tests: `tests::dhw_status_combines_ebusd_and_db_readings_into_one_snapshot`
 
-### DHW status falls back to safe defaults when upstream reads fail
+### Failed upstream reads
 
-If ebusd commands or the PostgreSQL `dhw_t1` query fail or return malformed values, the live DHW-status endpoint must still return `{ "ok": true }` rather than failing the whole request.
-
-Unavailable hot outlet and cylinder temperatures must be null, not zero.
+DHW status retains `ok: true` with null unavailable outlet and cylinder temperatures, not zero.
 
 Tests: `tests::dhw_status_falls_back_to_safe_defaults_when_upstream_reads_fail`
 
-### DHW boost returns ok true only for done
-
-The one-shot DHW boost endpoint must return `{ "ok": true }` only when ebusd replies with `done` to `write -c 700 HwcSFMode load`.
+### Boost returns `ok: true` only for `done` after `write -c 700 HwcSFMode load`
 
 Tests: `tests::dhw_boost_returns_ok_true_only_for_done`
 
-### DHW boost unexpected replies include ok false and the reply text
-
-If ebusd accepts the boost command but returns an unexpected reply string, the endpoint must return `{ "ok": false, "error": ... }` carrying that reply so the dashboard gets a stable failure shape.
+### Unexpected Boost replies return `ok: false` with the reply as error text
 
 Tests: `tests::dhw_boost_unexpected_replies_include_ok_false_and_reply_text`
 
-### DHW boost transport failures include ok false and error text
-
-If the ebusd TCP request itself fails, the endpoint must still return `{ "ok": false, "error": ... }` with non-empty transport error text rather than panicking or claiming success.
+### Boost transport failures return `ok: false` with a nonempty error
 
 Tests: `tests::dhw_boost_transport_failures_include_ok_false_and_error_text`
 
-### DHW status malformed numeric replies default only the affected fields
+### Malformed target and storage readings
 
-If ebusd returns malformed numeric text for `HwcTempDesired` or `HwcStorageTemp`, the live DHW-status endpoint must return `0.0` for an invalid target and `null` for unavailable storage.
-
-It must preserve other successfully read fields such as `sfmode`, parsed `return_temp`, charging state, and PostgreSQL `t1_hot`.
+Default target to 0.0 and storage to null independently. Preserve valid `sfmode`, `return_temp`, charging and `t1_hot`.
 
 Tests: `tests::dhw_status_malformed_numeric_replies_default_only_the_affected_fields`
 
-### Retained slashless Zigbee topics are cached for dashboard decisions
-
-When Zigbee2MQTT delivers a non-bridge topic without a slash, z2m-hub must cache that payload in `z2m_state` so later dashboard reads and toggle decisions can use it immediately.
+### Cache slashless non-bridge topics for dashboard reads and toggles
 
 Tests: `tests::slashless_non_bridge_topics_are_cached_for_dashboard_decisions`
 
-### Bridge and nested Zigbee topics are not cached as device state
-
-Bridge topics and slash-containing topics such as command acknowledgements must not be inserted into the retained device-state cache because they are not dashboard device snapshots.
+### Exclude bridge and nested Zigbee topics from device state
 
 Tests: `tests::bridge_and_nested_topics_are_not_cached_as_device_state`
 
-### Retained slashless Zigbee topics overwrite older cached state
+### New device reports replace older cached payloads
 
-When Zigbee2MQTT later replays or updates the same slashless device topic, z2m-hub must replace the cached payload so dashboard reads and toggle decisions use the latest state rather than stale retained data.
+Preserve usable relay state across partial updates and the command guard.
 
 Tests: `tests::slashless_non_bridge_topics_overwrite_older_cached_state`
 
-### Malformed Zigbee JSON leaves cached state unchanged
-
-If a Zigbee2MQTT WebSocket frame is not valid `Z2mMessage` JSON, z2m-hub must ignore it completely rather than clearing or overwriting retained device state or mutating automation state.
+### Malformed Zigbee JSON leaves cache and automation state unchanged
 
 Tests: `tests::malformed_zigbee_json_leaves_cached_state_unchanged`
 
 ## PostgreSQL interface
 
-These specs cover the fail-safe PostgreSQL read/write contract outside the live database integration tests.
-
-### Query fallback returns zero defaults on transport failure
-
-When the PostgreSQL transport has died after connect, `query_pg_f64` must return `(0.0, "")` rather than propagating an error or panicking. This preserves the safety-critical fallback contract used by the DHW model and dashboard handlers.
+### `query_pg_f64` returns `(0.0, "")` on transport failure
 
 Tests: `tests::query_fallback_returns_zero_defaults_on_transport_failure`
 
-### Reconnecting reader returns zero defaults when connect fails
-
-When `ReconnectingPg` cannot establish a PostgreSQL session at all, its read path must still return `(0.0, "")` so boot and dashboard reads fail safe before any connection exists.
+### `ReconnectingPg` reads return `(0.0, "")` on connect failure
 
 Tests: `tests::reconnecting_reader_returns_zero_defaults_when_connect_fails`
 
-### Reconnecting writer ignores connect failures before a session exists
-
-When `ReconnectingPg` cannot establish a PostgreSQL session at all, its write path must log the connect error and return normally so the DHW loop keeps running.
+### Reconnecting writes log connection failures and return without stopping the loop
 
 Tests: `tests::reconnecting_writer_ignores_connect_failures_before_a_session_exists`
 
-### Write row maps all dhw columns from state
+### Write row maps all DHW columns
 
-The pure row-mapping helper feeding `write_dhw_to_pg` must project every persisted `dhw` column from `DhwState` with the expected PostgreSQL types and values, including `model_version = 4`.
-
-This keeps the persistence contract PostgreSQL-first by testing the actual insert payload shape.
+Check PostgreSQL types and values projected from `DhwState`, including `model_version = 4`.
 
 Tests: `tests::dhw_write_row_maps_all_dhw_columns_from_state`
 
-### Bottom zone hot threshold at thirty degrees
-
-With a usable lower reading, `bottom_zone_hot` is true above 30°C and false at or below 30°C. The numeric writer uses NULL if that reading is unavailable.
+### `bottom_zone_hot` requires storage above 30°C and is NULL without a reading
 
 Tests: `tests::bottom_zone_hot_threshold_at_thirty_degrees`
 
-### Charge state strings match dhw schema values
+### Charge state strings
 
-Every `DhwChargeState` variant (`full`, `partial`, `standby`, `charging_below`, `charging_uniform`) must map to the exact string written into the PostgreSQL `charge_state` column.
+Persist `full`, `partial`, `standby`, `charging_below` and `charging_uniform` exactly.
 
 Tests: `tests::dhw_write_row_encodes_all_charge_states_correctly`
 
-### Write failure does not stop the caller
-
-When the PostgreSQL connection has failed, the write function must log the error and return normally so the DHW tracking loop continues.
+### Log write failures without stopping the caller
 
 Tests: `tests::write_failure_does_not_stop_the_caller`
 
-### Write to unreachable server does not stop the caller
-
-When the PostgreSQL server is unreachable (dead connection), the write function must log the transport error and return normally so the DHW tracking loop continues.
+### Log dead transport errors without stopping the writer’s caller
 
 Tests: `tests::write_to_unreachable_server_does_not_stop_the_caller`
 
 ## DHW autoload
 
-These specs cover the pure bounds logic that decides whether a database-recommended capacity value should upgrade the runtime full_litres.
-
-### Autoload applies max of config and recommended when in sane range
-
-When the recommended value is within `[full_litres_min, full_litres_max]`, the result must be `max(current, recommended)` so capacity can only increase.
+### In-range recommendations select `max(current, recommended)`
 
 Tests: `tests::autoload_applies_max_when_in_sane_range`
 
-### Autoload rejects values outside sane bounds
-
-When the recommended value is above `full_litres_max` or below `full_litres_min`, the function must return `None` so the caller ignores it.
+### Out-of-range recommendations return `None`
 
 Tests: `tests::autoload_rejects_outside_sane_bounds`
 
-### Autoload accepts values at exact boundaries
-
-Recommended values exactly equal to `full_litres_min` or `full_litres_max` must be accepted, not rejected.
+### Accept exact `full_litres_min` and `full_litres_max`
 
 Tests: `tests::autoload_accepts_at_exact_boundaries`
 
 ### Autoload never decreases current capacity
 
-For any in-range recommended value, the autoload result must be greater than or equal to the current value, ensuring capacity can only increase at startup.
-
 Tests: `tests::prop::autoload_never_decreases_current`
 
 ## DHW loop orchestration
-
-Exercise source timestamps through charge tracking, persistence and the phone API.
 
 ### Household draw acceptance
 
@@ -382,35 +292,23 @@ Tests: `tests::failed_invalidation_is_retried_even_without_telemetry`
 
 ## Heating proxy
 
-These specs cover the thin JSON relay contract between z2m-hub and the separate heating-mvp service.
-
-### Heating proxy passes success JSON through unchanged
-
-When the upstream heating service returns valid JSON, z2m-hub must relay that JSON body unchanged rather than rewrapping it.
+### Relay successful upstream JSON unchanged
 
 Tests: `tests::heating_proxy_passes_success_json_through_unchanged`
 
-### Heating mode style errors include ok false
-
-For preview, trial start, and hand-back actions, local JSON or transport errors must be wrapped as `{ "ok": false, "error": ... }` so the dashboard gets a stable failure shape.
+### Action transport and JSON errors return `{"ok":false,"error":…}`
 
 Tests: `tests::heating_proxy_mode_errors_include_ok_false`
 
-### Heating status style errors omit ok false
-
-For the heating status read path, local JSON or transport errors must be wrapped as `{ "error": ... }` without adding an optimistic `ok` field.
+### Status errors return `{"error":…}` without `ok`
 
 Tests: `tests::heating_proxy_status_errors_omit_ok_false`
 
-### Heating status calls upstream status with GET
-
-The heating status wrapper must call the upstream `/status` endpoint with HTTP GET and relay the returned JSON unchanged.
+### Status uses upstream `GET /status` and returns the JSON unchanged
 
 Tests: `tests::heating_status_calls_upstream_status_with_get`
 
-### Heating status invalid JSON keeps status error shape
-
-If the upstream status endpoint replies with malformed JSON, z2m-hub must return an `{ "error": ... }` object without adding `ok: false`, preserving the read-path error shape.
+### Invalid status JSON keeps the status error shape
 
 Tests: `tests::heating_status_invalid_json_keeps_status_error_shape`
 
@@ -428,83 +326,55 @@ Tests: `tests::heating_handback_invalid_json_is_not_success`
 
 ## Config loading
 
-These specs cover the startup fallback contract for `/etc/z2m-hub.toml` and the DHW defaults it feeds into runtime state.
-
-### Missing config file falls back to built in defaults
-
-When the TOML file is absent, config loading must return the built-in DHW defaults and PostgreSQL DNS hostname rather than failing startup.
+### Missing TOML uses built-in DHW defaults and PostgreSQL hostname
 
 Tests: `tests::missing_config_file_falls_back_to_built_in_defaults`
 
-### Partial config uses serde defaults for sane bounds
-
-When the TOML file sets only the required DHW fields, use the serde defaults for the sane bounds and the default PostgreSQL DNS hostname.
+### Required DHW fields alone use default bounds and PostgreSQL hostname
 
 Tests: `tests::partial_config_uses_serde_defaults_for_sane_bounds`
 
-### Invalid config falls back to built in defaults
-
-When the TOML file exists but cannot be parsed into the expected schema, config loading must fall back to the built-in defaults.
+### Malformed TOML falls back to built-in defaults
 
 Tests: `tests::invalid_config_falls_back_to_built_in_defaults`
 
 ## Password resolution
 
-These specs verify PostgreSQL password resolution in `DatabaseConfig`.
+See [credential policy](../docs/operations.md#credentials).
 
-For Pi/Linux services, production uses systemd encrypted credentials; dev/test may use one-shot `PGPASSWORD` injection from `ak` on the trusted dev/test machine. Secrets are never stored in TOML.
-
-### Systemd credential is used when available
-
-When `$CREDENTIALS_DIRECTORY/pgpassword` exists, its content must be used as the password. This is the production path via `systemd-creds encrypt`.
+### Read `$CREDENTIALS_DIRECTORY/pgpassword` when available
 
 Tests: `tests::systemd_credential_is_used_when_available`
 
-### Systemd credential takes precedence over PGPASSWORD
-
-When both the systemd credential file and `PGPASSWORD` exist, the credential file must win so production secrets are not silently shadowed by a shell environment.
+### Systemd credential takes precedence over `PGPASSWORD`
 
 Tests: `tests::systemd_credential_takes_precedence_over_pgpassword`
 
-### Connection string includes resolved password
-
-When a password is resolved from either supported source, `to_connection_string()` must include it as a `password=` parameter.
+### Include the resolved `password=` in the connection string
 
 Tests: `tests::connection_string_includes_resolved_password`
 
-### Blank systemd credential falls back to PGPASSWORD
-
-When the credential file is present but trims to empty content, password resolution must ignore it and fall back to `PGPASSWORD` rather than returning an unusable blank password.
+### Blank systemd credential falls back to `PGPASSWORD`
 
 Tests: `tests::blank_systemd_credential_falls_back_to_pgpassword`
 
-### Missing systemd credential file falls back to PGPASSWORD
-
-When `$CREDENTIALS_DIRECTORY` is set but `pgpassword` is absent or unreadable there, password resolution must still fall back to `PGPASSWORD` rather than acting like a blank production credential was supplied.
+### Missing or unreadable credential falls back to `PGPASSWORD`
 
 Tests: `tests::missing_systemd_credential_file_falls_back_to_pgpassword`
 
-### Connection string omits password when none resolved
+### Without either source omit `password=` from the connection string
 
-When no credential directory is set and no `PGPASSWORD` env var exists, `to_connection_string()` must not include a `password=` parameter.
-
-The test must clear any ambient `PGPASSWORD` first so a developer shell or CI environment cannot create a false failure.
+Clear ambient `PGPASSWORD` in the fixture.
 
 Tests: `tests::connection_string_omits_password_when_none_resolved`
 
 ## eBUS interface
 
-These specs cover the small parsing rules z2m-hub applies to ebusd text responses before combining them with sensor data.
-
-### Status01 hwc suffix marks charging
-
-A valid six-field Status01 response ending in `;hwc` must be recognised as active DHW charging even when the sfmode string is not `load`.
+### A valid six-field `Status01` ending in `;hwc` reports charging even without `load`
 
 Tests: `tests::status01_hwc_suffix_marks_charging`
 
-### Boost request is not delivered heat
-
-The DHW status snapshot must still report charging when `HwcSFMode` is `load` even if the Status01 pump-state suffix is something else.
+### `load` alone marks the Boost UI as charging, not the physical estimator
 
 Tests: `tests::pump_off_does_not_indicate_a_charge`
 
@@ -522,7 +392,7 @@ Tests: `tests::unavailable_circuit_temperatures_are_not_zero`
 
 ### Storage helper rejects unusable readings
 
-The direct `HwcStorageTemp` helper must accept numeric replies strictly between 0°C and 100°C, excluding subnormal-scale float32 values and return no temperature on a failed read or malformed reply.
+Only accept numeric `HwcStorageTemp` strictly between 0 and 100°C, excluding float32 subnormal-scale values. Reject failed or malformed reads.
 
 Tests: `tests::storage_helper_rejects_unusable_readings`
 
@@ -532,21 +402,15 @@ Only valid pump state `hwc` reports DHW charging to the estimator. Valid non-DHW
 
 Tests: `tests::charging_helper_reads_physical_pump_mode`
 
-### eBUS command sends one newline-terminated request and trims the reply
-
-`ebusd_command` must send exactly `command + "\n"` on the TCP stream and trim trailing newline or surrounding whitespace from the reply before returning it to callers.
+### Send one newline-terminated command and trim surrounding reply whitespace
 
 Tests: `tests::ebusd_command_sends_one_newline_terminated_request_and_trims_the_reply`
 
-### eBUS command closes the write side before waiting for the reply
-
-`ebusd_command` must half-close the TCP socket after sending the request so ebusd can detect end-of-request and reply on the same connection without waiting for more bytes.
+### Half-close the TCP write side before waiting for the ebusd reply
 
 Tests: `tests::ebusd_command_closes_the_write_side_before_waiting_for_the_reply`
 
 ## Live DHW gap recovery
-
-Register-based recovery keeps an estimate separate from a continuously observed point and never turns history from the phone into model input.
 
 ### A single cumulative delta bounds the missing flow
 
@@ -562,11 +426,7 @@ Tests: `dhw_gap::tests::gap_refuses_reheat_unproven_history_and_contradictory_me
 
 ## Real PostgreSQL integration
 
-Run these ignored tests against a disposable TimescaleDB on loopback, never against the service database.
-
-Set `Z2M_TEST_PG_URL` to the fixture connection URL (explicit host `127.0.0.1`); run `cargo test --locked -- --ignored`. Seed `multical`, `dhw`, and `dhw_capacity` with recent synthetic rows. The tests do not load the service config or credentials.
-
-All write-path live-PG tests must run inside a transaction and roll it back before finishing. They exist to verify typing and timestamp behaviour against the real schema, not to leave marker rows in the production `dhw` hypertable.
+Use a **disposable TimescaleDB on loopback**, never the service database. Seed `multical`, `dhw` and `dhw_capacity` with recent synthetic rows first. Set `Z2M_TEST_PG_URL` to the fixture URL with the single explicit host `127.0.0.1`, then run `cargo test --locked -- --ignored`. Do not load service credentials. Wrap every write test in a transaction and roll it back.
 
 ### Draw archive decodes PostgreSQL flow and inlet temperature
 
@@ -620,36 +480,32 @@ A NULL above an older valid temperature must have no measurement timestamp. Reje
 
 Tests: `tests::pg_latest_hot_outlet_temperature_must_be_usable`
 
-### Row decoding returns f64 and timestamp string
+### Decode a real meter row
 
-A `query_pg_f64` call against real `multical` must return a plausible temperature and a non-empty RFC3339 timestamp string.
-
-This proves the PG transport produces the `(f64, String)` tuple shape expected by its callers.
+Expect a plausible `f64` temperature and RFC 3339 time. The test only checks the timestamp for positive values; zero can also signal the helper’s fallback.
 
 Tests: `tests::pg_row_decoding_returns_f64_and_timestamp`
 
 ### INSERT includes explicit time column
 
-After `write_dhw_to_pg`, the transaction-local `dhw` row must have a `time` value within the last few seconds, proving the `now()` timestamp is written explicitly rather than relying on server-side defaults.
+The writer must supply `now()`. The test checks recency, which alone cannot distinguish an explicit timestamp from a server default.
 
 Tests: `tests::pg_insert_includes_explicit_time_column`
 
-### INSERT column types match dhw table schema
+### Decode all nine `dhw` columns
 
-After `write_dhw_to_pg`, all nine columns of the transaction-local `dhw` row must decode to their expected Rust types (TIMESTAMPTZ, FLOAT8, INTEGER, TEXT, BOOLEAN) with values matching the input `DhwState`.
+Check TIMESTAMPTZ, FLOAT8, INTEGER, TEXT and BOOLEAN values against the supplied state.
 
 Tests: `tests::pg_insert_column_types_match_schema`
 
 ### Consecutive writes produce distinct rows
 
-Two `write_dhw_to_pg` calls with different state must each produce distinct rows in the transaction view of `dhw`.
-
-Both matching rows must be readable before rollback. PostgreSQL `now()` is the transaction start time, so two distinct rows in this test can have the same timestamp.
+Read both rows before rollback. PostgreSQL `now()` uses transaction start, so timestamps may coincide.
 
 Tests: `tests::pg_consecutive_writes_produce_distinct_rows`
 
-### End-to-end read and write against seeded tables
+### Seeded round trip
 
-All three tables (`multical`, `dhw`, `dhw_capacity`) must be readable via `query_pg_f64`, and a transaction-local `write_dhw_to_pg` followed by a read-back must round-trip the `remaining_litres` value exactly without persisting the test row.
+Read `multical`, `dhw` and `dhw_capacity`, then round-trip `remaining_litres` exactly within a transaction. Non-negative fallback values alone do not prove the seed reads succeeded.
 
 Tests: `tests::pg_end_to_end_seeded_integration`

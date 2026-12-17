@@ -2320,7 +2320,7 @@ mod tests {
         let mut heading = "";
         let mut depth = 0;
         let mut linked = false;
-        for line in include_str!("../lat.md/tests.md").lines() {
+        for line in include_str!("../tests/specs.md").lines() {
             if let Some((hashes, _)) = line.split_once(' ') {
                 if !hashes.is_empty() && hashes.bytes().all(|c| c == b'#') {
                     if hashes.len() <= depth {

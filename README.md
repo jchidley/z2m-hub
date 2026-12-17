@@ -1,35 +1,37 @@
 # z2m-hub
 
-Rust server for home automation. Connects to Zigbee2MQTT via WebSocket and a Vaillant heat pump via eBUS. Serves a mobile dashboard for controlling lights and hot water.
+A single Rust service for this household’s Zigbee lights, Vaillant heat pump and mobile dashboard. It assumes a trusted LAN, specific devices and a local meter archive. It is not a general-purpose home automation server.
 
-## Quick Start
+## Quick start
 
-On the household LAN, open **[the dashboard](http://pi5data.chidley.home:3030/)** in a browser. The hot-water card appears first. Opening the page reads status; it does not start a heating trial or request a charge.
+On the household LAN, open **[the dashboard](http://pi5data.chidley.home:3030/)**. The hot-water card appears first. Opening the page reads status without requesting a charge or starting a heating trial.
 
-For a local build check, run `cargo check --locked` from the repository root in Bash with Rust and Cargo installed. Building for the Pi also requires the `aarch64-unknown-linux-gnu` Rust target and a compatible GNU linker. Deployment is a separate operation; see [Build and deploy path](lat.md/infrastructure.md#build-and-deploy-path).
+- **Hot water:** The amount is an estimate of usable litres. Check its date: the phone keeps the last good reading during outages. **Boost** requests a charge; it does not confirm heat delivery.
+- **Lights:** Dark motion operates hall and landing together. A manual change overrides just that light for five minutes. Top landing is independent.
+- **Room comfort:** Record how a room felt. This does not set the thermostat.
+- **Space heating:** Only start an adaptive period while home to supervise. Before leaving, tap **Return to Vaillant control** and wait for **Hand-back verified**. No wall-panel change is needed. If unconfirmed, check [controller settings and the receipt](docs/interfaces.md#space-heating) before trying again. Vaillant retains hot-water scheduling.
 
-## What It Does
+## Local checks
 
-- **Motion → lights**: Two Aqara motion sensors trigger hall and landing lights when dark enough.
-- **Hot water gauge**: A physics-based DHW model estimates remaining usable hot water.
-- **DHW boost**: One tap requests a charge cycle from the heat pump via eBUS.
-- **Light toggles**: The dashboard controls hall, landing, and top landing switches.
-- **Room comfort**: Household members can record how a room felt; this is feedback, not a thermostat setting.
-- **Space heating**: While home to supervise, use **Start adaptive period**. To stop, use **Return to Vaillant control** on this dashboard and wait for **Hand-back verified**. No wall-panel change is needed. If an action is unconfirmed, check the controller and its settings before trying again. Hot-water scheduling stays with Vaillant. See [heating controls and verification](lat.md/interfaces.md#heating-mvp-proxy).
+With Rust and Cargo installed, run these in Bash from the repository root. **Do not start the service for a local check:** its defaults target household services.
 
-## Documentation
+```bash
+cargo check --locked
+cargo test --locked
+```
 
-- [Documentation index](lat.md/lat.md) — canonical architecture, domain rules, interfaces, infrastructure, and constraints
-- [`AGENTS.md`](AGENTS.md) — agent workflow, commands, and repo-specific execution rules
+Expect a successful build check and no failed tests. The [database suite](tests/specs.md#real-postgresql-integration) is intentionally skipped. With Node.js installed, run `node tests/dhw-dashboard.mjs` for the mocked dashboard regression.
 
-For Symphony-style agent runs, use an isolated issue workspace instead of the main checkout.
+## Maintenance
 
-Use [the plan](lat.md/plan.md) for the operational queue and latest aggregate review. The technical docs define the intended behaviour; code shows what this revision implements. If they disagree, record the discrepancy rather than silently changing the requirement.
+- [Architecture and constraints](docs/architecture.md) · [API and protocols](docs/interfaces.md)
+- [Lighting](docs/lighting.md) · [Hot-water model](docs/dhw.md) · [Capacity calibration](docs/calibration.md)
+- [Configuration and releases](docs/operations.md) · [Open work](TASKS.md)
+- [Test specifications](tests/specs.md) · [Agent instructions](AGENTS.md)
 
-## About This Code
+## About this code
 
-Almost all of this code is AI/LLM-generated. It's best used as a source of
-inspiration for your own AI/LLM efforts rather than as a traditional library.
+Almost all of this code is AI/LLM-generated.
 
 ## License
 

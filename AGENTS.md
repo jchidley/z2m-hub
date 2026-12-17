@@ -1,26 +1,18 @@
-# z2m-hub agent guide
+# Working on z2m-hub
 
-`z2m-hub` is a Rust service that replaces Home Assistant for a LAN-only Zigbee + heat-pump setup.
+Before substantive changes, read [architecture and constraints](docs/architecture.md) and the relevant [domain contract](README.md#maintenance). Flag disagreements rather than rewriting requirements to match code. Check changed relative links and heading anchors.
 
-## Working root and docs
+## Local validation
 
-Run Pi sessions and local commands from the repository root. Start at the [documentation index](lat.md/lat.md) and read the relevant pages. Before substantive code changes, consult [architecture](lat.md/architecture.md) and [constraints](lat.md/constraints.md). For protocol-test isolation, follow the loopback fixture pattern in [`src/main.rs`](src/main.rs) used by [Explicit heating actions only](lat.md/tests.md#explicit-heating-actions-only).
+**Do not use `cargo run` as a smoke test.** Defaults connect to household services. Keep tests off real devices and service databases.
 
-Update the relevant docs when behaviour, architecture, constraints, or tests change. Use relative Markdown links and verify changed paths and heading anchors; no separate docs app is required. [README.md](README.md) is the entry point for users and contributors.
+- Build and test: `cargo check --locked` and `cargo test --locked`.
+- Dashboard changes: also run `node tests/dhw-dashboard.mjs`. Keep the UI usable at 320 px without internet access.
+- For a focused check after [test spec](tests/specs.md) edits: `cargo test --locked every_leaf_test_spec_names_a_registered_test`. The full suite includes it.
+- For protocol tests, inject ephemeral loopback endpoints as in `serve_heating_fixture` and `spawn_ebusd_test_server` in [src/main.rs](src/main.rs). [Disposable TimescaleDB tests](tests/specs.md#real-postgresql-integration) run separately.
 
-## Commands
+## Operational boundaries
 
-- Build check: `cargo check --locked`
-- Local tests: `cargo test --locked`. For the separate disposable database suite, see [Real PostgreSQL integration](lat.md/tests.md#real-postgresql-integration).
-- After test-spec edits, run `cargo test --locked every_leaf_test_spec_names_a_registered_test` to check the [test-name mappings](lat.md/tests.md).
-- Build for Pi: `cargo build --release --target aarch64-unknown-linux-gnu`
-- Deployment is separate from validation. Follow [Build and deploy path](lat.md/infrastructure.md#build-and-deploy-path); never restart during a DHW charge or when its status is uncertain.
-- Logs: `ssh jack@pi5data 'sudo journalctl -u z2m-hub -f'`
-- Status: `ssh jack@pi5data 'sudo systemctl status z2m-hub'`
-
-## Key boundaries
-
-- Do not modify Zigbee2MQTT config directly; use its API.
-- Do not use `tokio::process` for runtime integrations.
-- Keep the dashboard usable on a small phone over LAN.
-- Cross-compile for `aarch64-unknown-linux-gnu` when building for `pi5data`.
+- Use the Zigbee2MQTT API; never edit its config directly.
+- Use native protocol clients, not `tokio::process`, for runtime integrations.
+- Follow the [release procedure](docs/operations.md#release) to cross-compile for pi5data. Validation does not authorize deployment. **Never restart during a DHW charge or when charge status is uncertain.**

@@ -19,8 +19,8 @@ gap_dissolved = 1.5
 # Sane range for autoloaded full_litres from database
 full_litres_min = 160.0
 full_litres_max = 220.0
-# WWHR adjustment is calculated by dhw-inflection-detector.py and
-# written to the database (dhw_capacity table). z2m-hub reads it on startup.
+# At startup, a recent in-range dhw_capacity recommendation can raise
+# full_litres, never lower it.
 
 [database]
 # PostgreSQL connection (TimescaleDB on pi5data)
