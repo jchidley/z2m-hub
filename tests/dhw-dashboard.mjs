@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const embedded = readFileSync(new URL('../src/main.rs', import.meta.url), 'utf8');
+const embedded = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
 const sectionOrder = [
   'id="dhw-card"', 'id="lights"', 'id="shower-litres"', 'id="comfort-title">Room comfort</h2>',
   'id="draws"', 'id="heating-action"',
