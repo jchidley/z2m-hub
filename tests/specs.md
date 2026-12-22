@@ -416,13 +416,25 @@ Tests: `ebus::tests::ebusd_command_closes_the_write_side_before_waiting_for_the_
 
 An overnight telemetry gap and a subsequent shower reduce the dated estimate using a single register delta and one 10 L quantization allowance. Applying a temperature cap must still account for later use.
 
-Tests: `dhw_gap::tests::gap_bounds_overnight_and_shower_from_the_single_register_delta`
+Tests: `dhw_gap::tests::gap_bounds_overnight_and_shower_from_the_single_register_delta`, `dhw_gap::tests::prop::gap_estimate_bounds_stay_ordered_and_non_increasing_on_draws`, `dhw_gap::tests::thermal_cap_keeps_minimum_at_zero_across_later_register_advances`
+
+### Refresh preserves live thermal evidence
+
+Interleave registered draws, outages and archive reconstruction that misses a brief live cap. Compare both bounds to the original capped register budget.
+
+Tests: `dhw::tests::refresh_preserves_live_caps_across_draws_and_outages`
 
 ### Conflicting heat or meter evidence rules out gap recovery
 
 Reject missing or changed heat-yield evidence, observed reheat, a materially warming lower probe, a conflicting anchor, a register reversal and an intervening cold outlet reading.
 
 Tests: `dhw_gap::tests::gap_refuses_reheat_unproven_history_and_contradictory_meter_rows`
+
+### Each missing live reading uses its own archive deadline
+
+Switch pump and lower readings independently between available and unavailable, including the exact 150-second boundary.
+
+Tests: `dhw::tests::gap_visibility_tracks_each_live_to_archive_transition`
 
 ## Real PostgreSQL integration
 

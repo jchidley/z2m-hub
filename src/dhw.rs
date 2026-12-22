@@ -83,6 +83,7 @@ pub(crate) struct DhwState {
     pub last_known: Option<(DateTime<Utc>, DisplayEstimate)>,
     pub last_sample: Option<ValidMeterSample>,
     pub last_heat: Option<DateTime<Utc>>,
+    suspended_gap: Option<GapEstimate>,
     pub gap_anchor: Option<GapAnchor>,
     pub pending_write: bool,
     pub hot_reference_at: Option<DateTime<Utc>>,
@@ -111,6 +112,7 @@ impl DhwState {
             last_known: None,
             last_sample: None,
             last_heat: None,
+            suspended_gap: None,
             gap_anchor: None,
             pending_write: false,
             hot_reference_at: None,
@@ -126,6 +128,25 @@ impl DhwState {
             charge_phase: ChargePhase::Untracked,
             charge_status_unavailable: true,
             charge_state: DhwChargeState::Standby,
+        }
+    }
+
+    fn clear_quantity(&mut self) {
+        if let Quantity::Gap(estimate) = self.quantity {
+            self.suspended_gap = Some(estimate);
+        }
+        self.quantity = Quantity::Unknown;
+    }
+
+    fn install_gap(&mut self, estimate: GapEstimate) {
+        self.clear_quantity();
+        let reconciled = match self.suspended_gap {
+            Some(old) => estimate.reconcile(old, self.current_hwc),
+            None => Some(estimate),
+        };
+        if let Some(gap) = reconciled {
+            self.suspended_gap = None;
+            self.quantity = Quantity::Gap(gap);
         }
     }
 
@@ -184,7 +205,9 @@ pub(crate) fn visible_dhw_range(
                 range.litres,
             ))
         }
-        Quantity::Gap(estimate) if estimate.fresh_at(now) => {
+        Quantity::Gap(estimate)
+            if estimate.fresh_at(now, !s.charge_status_unavailable, s.current_hwc.is_some()) =>
+        {
             Some((estimate.sample_time(), estimate.litres()))
         }
         _ => None,
@@ -240,7 +263,7 @@ fn forget_charge(s: &mut DhwState) {
 
 pub(crate) fn break_dhw_continuity(s: &mut DhwState) {
     s.pending_write |= s.quantity.litres().is_some();
-    s.quantity = Quantity::Unknown;
+    s.clear_quantity();
     s.hot_reference_at = None;
     s.charge_end_at = None;
     forget_charge(s);
@@ -270,7 +293,7 @@ pub(crate) fn advance_intermediate_rows(
             }
             if let Quantity::Gap(estimate) = &mut s.quantity {
                 if !estimate.advance(raw, None, cfg) {
-                    s.quantity = Quantity::Unknown;
+                    s.clear_quantity();
                 }
             }
             continue;
@@ -309,7 +332,7 @@ pub(crate) fn advance_intermediate_rows(
             _ => true,
         };
         if !still_supported {
-            s.quantity = Quantity::Unknown;
+            s.clear_quantity();
         }
         s.last_sample = Some(m);
     }
@@ -326,6 +349,10 @@ pub(crate) fn apply_dhw_sample(
 ) -> bool {
     if status == ChargeStatus::Active {
         s.gap_anchor = None;
+        s.suspended_gap = None;
+        if matches!(s.quantity, Quantity::Gap(_)) {
+            s.quantity = Quantity::Unknown;
+        }
     }
     s.charge_status_unavailable = status == ChargeStatus::Unknown;
     s.current_hwc = lower;
@@ -376,14 +403,14 @@ pub(crate) fn apply_dhw_sample(
             || status != ChargeStatus::Idle
             || !lower.is_some_and(|v| range.still_supported(volume, m.t1(), v))
         {
-            s.quantity = Quantity::Unknown;
+            s.clear_quantity();
         }
     }
     if let Quantity::Gap(estimate) = &mut s.quantity {
         // A recent history check supports a range through a missed live eBUS
         // poll. Any observed DHW operation or contradictory sample clears it.
-        if status == ChargeStatus::Active || !estimate.advance(m.as_sample(), lower, cfg) {
-            s.quantity = Quantity::Unknown;
+        if !estimate.advance(m.as_sample(), lower, cfg) {
+            s.clear_quantity();
         }
     }
     let before = s.quantity.litres();
@@ -531,6 +558,7 @@ pub(crate) fn remember_gap_anchor(
 ) {
     if let (ChargeStatus::Idle, Some(lower), Quantity::Known(b)) = (status, hwc, s.quantity) {
         if b.sample().fresh_at(now) {
+            s.suspended_gap = None;
             s.gap_anchor = GapAnchor::new(b.sample(), b.litres(), lower);
         }
     }
@@ -737,17 +765,26 @@ pub(crate) async fn dhw_tracking_loop(
                             .await;
                         s = state.lock().await;
                         match gap {
-                            Ok(Ok(Some(estimate))) if estimate.fresh_at(Utc::now()) => {
-                                if !matches!(s.quantity, Quantity::Gap(_)) {
-                                    info!(
-                                        "DHW recovered register estimate: {:?}",
-                                        estimate.litres()
-                                    );
+                            Ok(Ok(Some(estimate)))
+                                if estimate.fresh_at(
+                                    Utc::now(),
+                                    charge_status == ChargeStatus::Idle,
+                                    hwc.is_some(),
+                                ) =>
+                            {
+                                let recovering = !matches!(s.quantity, Quantity::Gap(_));
+                                s.install_gap(estimate);
+                                if recovering {
+                                    if let Quantity::Gap(gap) = s.quantity {
+                                        info!(
+                                            "DHW recovered register estimate: {:?}",
+                                            gap.litres()
+                                        );
+                                    }
                                 }
-                                s.quantity = Quantity::Gap(estimate);
                             }
                             Ok(Ok(_)) if matches!(s.quantity, Quantity::Gap(_)) => {
-                                s.quantity = Quantity::Unknown;
+                                s.clear_quantity();
                             }
                             Ok(Err(err)) => warn!("DHW gap history unavailable: {err}"),
                             Err(_) => warn!("DHW gap history timed out"),
@@ -840,6 +877,7 @@ pub(crate) mod tests {
             last_known: None,
             last_sample: Some(initial),
             last_heat: None,
+            suspended_gap: None,
             gap_anchor: None,
             pending_write: false,
             hot_reference_at: None,
@@ -857,6 +895,72 @@ pub(crate) mod tests {
             },
             charge_status_unavailable: false,
             charge_state: DhwChargeState::Full,
+        }
+    }
+
+    #[test]
+    fn gap_visibility_tracks_each_live_to_archive_transition() {
+        let cfg = test_cfg();
+        let from = Utc::now();
+        let end = from + TimeDelta::seconds(240);
+        let current = sample(end, 1000., 46.);
+        let mut s = DhwState::new(220.);
+        s.install_gap(dhw_gap::test_gap(
+            sample(from, 1000., 46.),
+            current,
+            from + TimeDelta::seconds(60),
+            from + TimeDelta::seconds(100),
+            &cfg,
+        ));
+        for (offset, status, lower, visible) in [
+            (0, ChargeStatus::Idle, Some(wt(41.2)), true),
+            (1, ChargeStatus::Unknown, Some(wt(41.2)), false),
+            (10, ChargeStatus::Idle, None, true),
+            (11, ChargeStatus::Idle, None, false),
+            (12, ChargeStatus::Idle, Some(wt(41.2)), true),
+            (13, ChargeStatus::Active, Some(wt(41.2)), false),
+        ] {
+            let now = end + TimeDelta::seconds(offset);
+            apply_dhw_sample(&mut s, &cfg, Some(current), now, status, lower);
+            assert_eq!(
+                visible_dhw_range(&s, now).is_some(),
+                visible,
+                "tick {offset}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn refresh_preserves_live_caps_across_draws_and_outages(
+            steps in proptest::collection::vec((0u8..4, proptest::bool::ANY, proptest::bool::ANY), 1..12)
+        ) {
+            let cfg = test_cfg();
+            let from = Utc::now();
+            let base = sample(from, 1000., 46.);
+            let mut now = from + TimeDelta::seconds(20);
+            let mut meter = sample(now, 1000., 46.);
+            let mut s = DhwState::new(220.);
+            s.install_gap(dhw_gap::test_gap(base, meter, now, now, &cfg));
+            apply_dhw_sample(&mut s, &cfg, Some(meter), now, ChargeStatus::Idle, Some(wt(40.5)));
+            let mut expected = LitresRange {min: 0., max: 148.};
+            assert_eq!(visible_dhw_range(&s, now).unwrap().1, expected);
+            let mut moved = 0.;
+            for (steps, outage, refresh) in steps {
+                now += TimeDelta::seconds(10);
+                moved += f64::from(steps) * 10.;
+                meter = sample(now, 1000. + moved, 46.);
+                if outage {
+                    apply_dhw_sample(&mut s, &cfg, None, now, ChargeStatus::Unknown, None);
+                    assert!(visible_dhw_range(&s, now).is_none());
+                }
+                apply_dhw_sample(&mut s, &cfg, Some(meter), now, ChargeStatus::Idle, Some(wt(41.2)));
+                if outage || refresh || visible_dhw_range(&s, now).is_none() {
+                    s.install_gap(dhw_gap::test_gap(base, meter, now, now, &cfg));
+                }
+                expected.max = (148. - (moved - 10.).max(0.)).max(0.);
+                proptest::prop_assert_eq!(visible_dhw_range(&s, now).unwrap().1, expected);
+            }
         }
     }
 
@@ -977,7 +1081,7 @@ pub(crate) mod tests {
         let cfg = test_cfg();
         let start = Utc::now() - TimeDelta::seconds(100);
         let mut s = app.dhw_state.lock().await;
-        s.quantity = Quantity::Unknown;
+        s.clear_quantity();
         s.full_litres = 220.;
         let tick = |s: &mut DhwState, sec: i64, vol, flow, status, lower: Option<f64>| {
             let time = start + TimeDelta::seconds(sec);

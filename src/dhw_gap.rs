@@ -230,7 +230,7 @@ const GAP_STORAGE_CADENCE: TimeDelta = TimeDelta::seconds(150);
 const GAP_EVIDENCE_AGE: TimeDelta = TimeDelta::seconds(90);
 const GAP_ARCHIVE_TAIL: TimeDelta = TimeDelta::seconds(150);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GapAnchor {
     sample: ValidMeterSample,
     litres: f64,
@@ -253,7 +253,9 @@ impl GapAnchor {
 pub(crate) struct GapEstimate {
     anchor: GapAnchor,
     sample: RegisteredMeterSample,
-    heat_valid_until: DateTime<Utc>,
+    history_until: DateTime<Utc>,
+    status_until: DateTime<Utc>,
+    lower_until: DateTime<Utc>,
     draw_outlet: Option<WaterTemp>,
     last_lower: WaterTemp,
     thermal_limit: Option<ThermalLimit>,
@@ -263,6 +265,7 @@ pub(crate) struct GapEstimate {
 struct ThermalLimit {
     litres: f64,
     register_budget: f64,
+    active: bool,
 }
 
 fn after_draw(litres: f64, from: f64, to: f64) -> LitresRange {
@@ -279,8 +282,8 @@ impl GapEstimate {
         let mut range = after_draw(self.anchor.litres, self.anchor.sample.volume(), volume);
         if let Some(limit) = self.thermal_limit {
             let upper = limit.litres.min((limit.register_budget - volume).max(0.));
-            if upper < range.max {
-                range.max = upper;
+            if limit.active || upper < range.max {
+                range.max = range.max.min(upper);
                 range.min = 0.;
             }
         }
@@ -295,21 +298,54 @@ impl GapEstimate {
         self.sample.range_fresh_at(now)
     }
 
-    pub fn fresh_at(self, now: DateTime<Utc>) -> bool {
-        self.meter_fresh_at(now) && now <= self.heat_valid_until
+    pub fn fresh_at(self, now: DateTime<Utc>, live_status: bool, live_lower: bool) -> bool {
+        self.meter_fresh_at(now)
+            && now <= self.history_until
+            && (live_status || now <= self.status_until)
+            && (live_lower || now <= self.lower_until)
+    }
+
+    // A history query refreshes coverage, not the water in the cylinder.
+    // Live probe excursions can fall between archive samples.
+    pub fn reconcile(mut self, previous: Self, live_lower: Option<WaterTemp>) -> Option<Self> {
+        if self.anchor != previous.anchor {
+            return Some(self);
+        }
+        if self.sample.time() < previous.sample.time()
+            || self.sample.volume() < previous.sample.volume()
+            || (self.sample.time() == previous.sample.time() && self.sample != previous.sample)
+            || live_lower.is_some_and(|t| t.celsius() > previous.last_lower.celsius() + 1.)
+        {
+            return None;
+        }
+        if previous.last_lower.celsius() < self.last_lower.celsius() {
+            self.last_lower = previous.last_lower;
+        }
+        if let Some(old) = previous.thermal_limit {
+            self.tighten(old);
+        }
+        Some(self)
     }
 
     fn cap(&mut self, volume: f64, limit: f64) {
         let register_budget = volume + limit + METER_STEP_LITRES;
+        let tightened =
+            limit < after_draw(self.anchor.litres, self.anchor.sample.volume(), volume).max;
+        self.tighten(ThermalLimit {
+            litres: limit,
+            register_budget,
+            active: tightened,
+        });
+    }
+
+    fn tighten(&mut self, new: ThermalLimit) {
         self.thermal_limit = Some(match self.thermal_limit {
             Some(old) => ThermalLimit {
-                litres: old.litres.min(limit),
-                register_budget: old.register_budget.min(register_budget),
+                litres: old.litres.min(new.litres),
+                register_budget: old.register_budget.min(new.register_budget),
+                active: old.active || new.active,
             },
-            None => ThermalLimit {
-                litres: limit,
-                register_budget,
-            },
+            None => new,
         });
     }
 
@@ -442,7 +478,9 @@ fn register_gap(
     let mut estimate = GapEstimate {
         anchor,
         sample: anchor.sample.as_sample().registered()?,
-        heat_valid_until: now + GAP_EVIDENCE_AGE,
+        history_until: now + GAP_EVIDENCE_AGE,
+        status_until: statuses.last()?.0 + GAP_ARCHIVE_TAIL,
+        lower_until: lower.last()?.0 + GAP_ARCHIVE_TAIL,
         draw_outlet: None,
         last_lower: anchor.lower,
         thermal_limit: None,
@@ -461,6 +499,37 @@ fn register_gap(
         estimate.observe_storage(WaterTemp::new((*value)?)?, current.volume(), cfg)?;
     }
     Some(estimate)
+}
+
+#[cfg(test)]
+pub(crate) fn test_gap(
+    baseline: MeterSample,
+    current: MeterSample,
+    status_at: DateTime<Utc>,
+    lower_at: DateTime<Utc>,
+    cfg: &DhwConfig,
+) -> GapEstimate {
+    let from = baseline.time;
+    let idle = Some("Standby".to_string());
+    let anchor = GapAnchor::new(
+        baseline.validated().unwrap(),
+        220.,
+        WaterTemp::new(46.).unwrap(),
+    )
+    .unwrap();
+    register_gap(
+        anchor,
+        current.registered().unwrap(),
+        current.time,
+        &[baseline, current],
+        (
+            &[(from, idle.clone()), (status_at, idle)],
+            &[(from, Some(50.)), (current.time, Some(50.))],
+            &[(from, Some(46.)), (lower_at, Some(41.2))],
+        ),
+        cfg,
+    )
+    .unwrap()
 }
 
 pub(crate) async fn recover_register_gap(
@@ -514,21 +583,12 @@ pub(crate) async fn recover_register_gap(
         cfg,
     )
     .and_then(|mut estimate| {
-        // Direct evidence has priority. If eBUS misses, bound display by the
-        // age of both independent archived signals, not just the query time.
-        if live_status == ChargeStatus::Unknown {
-            estimate.heat_valid_until = estimate
-                .heat_valid_until
-                .min(statuses.last()?.0 + GAP_ARCHIVE_TAIL);
-        }
         if let Some(temp) = live_lower {
             estimate.observe_storage(temp, live_current.volume(), cfg)?;
-        } else {
-            estimate.heat_valid_until = estimate
-                .heat_valid_until
-                .min(lower.last()?.0 + GAP_ARCHIVE_TAIL);
         }
-        estimate.fresh_at(now).then_some(estimate)
+        estimate
+            .fresh_at(now, live_status == ChargeStatus::Idle, live_lower.is_some())
+            .then_some(estimate)
     }))
 }
 
@@ -604,7 +664,7 @@ mod tests {
                 max: 169.6
             }
         );
-        assert!(estimate.fresh_at(end));
+        assert!(estimate.fresh_at(end, true, true));
         let latest = sample(end + TimeDelta::seconds(30), 140210., 45.65, 360.);
         assert!(estimate.advance(latest, Some(wt(45.5)), &cfg));
         assert_eq!(
@@ -614,8 +674,8 @@ mod tests {
                 max: 159.6
             }
         );
-        assert!(estimate.fresh_at(end + TimeDelta::seconds(56)));
-        assert!(!estimate.fresh_at(end + TimeDelta::seconds(91)));
+        assert!(estimate.fresh_at(end + TimeDelta::seconds(56), true, true));
+        assert!(!estimate.fresh_at(end + TimeDelta::seconds(91), true, true));
         lower.last_mut().unwrap().1 = Some(36.);
         assert_eq!(check(&lower).litres().max, 148.);
         for row in lower.iter_mut().rev().take(2) {
@@ -685,5 +745,96 @@ mod tests {
         }
         let conflicting_anchor = sample(from, 90., 46., 0.);
         assert!(try_gap(&[conflicting_anchor, current], &statuses, &yields, &lower).is_none());
+    }
+
+    #[test]
+    fn thermal_cap_keeps_minimum_at_zero_across_later_register_advances() {
+        let from = DateTime::from_timestamp(1_795_998_460, 0).unwrap();
+        let end = from + TimeDelta::seconds(30);
+        let baseline = sample(from, 1000.0, 46.0, 0.0);
+        let current = sample(end, 1104.2, 45.0, 0.0);
+        let anchor = GapAnchor::new(baseline.validated().unwrap(), 243.54, wt(45.5)).unwrap();
+        let cfg = crate::config::HubConfig::default().dhw;
+        let idle = Some("Heating_Compressor_active".to_owned());
+        let statuses = [(from, idle.clone()), (end, idle)];
+        let yields = [(from, Some(50.0)), (end, Some(50.0))];
+        let lower_hist = [(from, Some(45.5)), (end, Some(40.0))];
+        let mut estimate = register_gap(
+            anchor,
+            current.registered().unwrap(),
+            end,
+            &[baseline, current],
+            (&statuses, &yields, &lower_hist),
+            &cfg,
+        )
+        .unwrap();
+
+        let capped = estimate.litres();
+        assert_eq!(
+            capped,
+            LitresRange {
+                min: 0.0,
+                max: 148.0
+            }
+        );
+
+        let later = sample(end + TimeDelta::seconds(10), 1129.01, 45.0, 0.0);
+        assert!(estimate.advance(later, Some(wt(40.0)), &cfg));
+        let after = estimate.litres();
+        assert_eq!(after.min, 0.0);
+        assert!(after.max < capped.max);
+    }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn gap_estimate_bounds_stay_ordered_and_non_increasing_on_draws(
+                litres in 50.0..=250.0_f64,
+                steps in proptest::collection::vec(
+                    (1i64..=60, 0.0..=25.0_f64, 0.0..=1500.0_f64, 40.0..=50.0_f64, 0.0..=2.0_f64),
+                    1..=20,
+                ),
+            ) {
+                let from = DateTime::from_timestamp(1_795_998_460, 0).unwrap();
+                let first_end = from + TimeDelta::seconds(30);
+                let baseline = sample(from, 1000.0, 46.0, 0.0);
+                let current = sample(first_end, 1000.0, 46.0, 0.0);
+                let anchor = GapAnchor::new(baseline.validated().unwrap(), litres, wt(45.5)).unwrap();
+                let cfg = crate::config::HubConfig::default().dhw;
+                let idle = Some("Heating_Compressor_active".to_owned());
+                let statuses = [(from, idle.clone()), (first_end, idle)];
+                let yields = [(from, Some(50.0)), (first_end, Some(50.0))];
+                let lower_hist = [(from, Some(45.5)), (first_end, Some(45.5))];
+                let mut estimate = register_gap(
+                    anchor,
+                    current.registered().unwrap(),
+                    first_end,
+                    &[baseline, current],
+                    (&statuses, &yields, &lower_hist),
+                    &cfg,
+                )
+                .unwrap();
+
+                let mut prev = estimate.litres();
+                prop_assert!(prev.min >= 0.0 && prev.min <= prev.max);
+                let mut time = first_end;
+                let mut volume = 1000.0;
+                let mut lower = 45.5;
+                for (dt_s, delta_vol, flow, t1, lower_drop) in steps {
+                    time += TimeDelta::seconds(dt_s);
+                    volume += delta_vol;
+                    lower = (lower - lower_drop).max(30.0);
+                    prop_assert!(estimate.advance(sample(time, volume, t1, flow), WaterTemp::new(lower), &cfg));
+                    let next = estimate.litres();
+                    prop_assert!(next.min >= 0.0 && next.min <= next.max);
+                    prop_assert!(next.max <= prev.max + 1e-9, "max rose from {} to {}", prev.max, next.max);
+                    prop_assert!(next.min <= prev.min + 1e-9, "min rose from {} to {}", prev.min, next.min);
+                    prev = next;
+                }
+            }
+        }
     }
 }
