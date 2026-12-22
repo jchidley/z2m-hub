@@ -1,27 +1,27 @@
-use crate::{dhw_gap::MeterSample, DhwConfig};
-
-const STEP_L: f64 = 10.0;
-const OUTLET_CUTOFF_C: f64 = 40.0;
+use crate::{
+    config::DhwConfig,
+    dhw_types::{MeterSample, ValidMeterSample, METER_STEP_LITRES, OUTLET_CUTOFF_C},
+    ebus::WaterTemp,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct DrawStart {
-    outlet: f64,
-    lower: Option<f64>,
+    outlet: WaterTemp,
+    lower: Option<WaterTemp>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Balance {
-    sample: MeterSample,
+    sample: ValidMeterSample,
     litres: f64,
     difference: f64,
     flow_since_pulse: bool,
-    last_lower: Option<f64>,
+    last_lower: Option<WaterTemp>,
     draw: Option<DrawStart>,
 }
 
 impl Balance {
-    pub(super) fn new(sample: MeterSample, litres: f64) -> Option<Self> {
-        sample.inputs()?;
+    pub(super) fn new(sample: ValidMeterSample, litres: f64) -> Option<Self> {
         (litres.is_finite() && litres >= 0.0).then_some(Self {
             sample,
             litres,
@@ -32,7 +32,7 @@ impl Balance {
         })
     }
 
-    pub(super) fn sample(&self) -> MeterSample {
+    pub(super) fn sample(&self) -> ValidMeterSample {
         self.sample
     }
 
@@ -53,32 +53,27 @@ impl Balance {
     pub(super) fn advance(
         &mut self,
         sample: MeterSample,
-        lower: Option<f64>,
+        lower: Option<WaterTemp>,
         cfg: &DhwConfig,
     ) -> bool {
-        if !sample.follows(self.sample)
-            || lower.is_some_and(|v| !crate::plausible_water_temp(v))
-            || [
-                cfg.draw_flow_min,
-                cfg.hwc_crash_threshold,
-                cfg.vol_above_hwc,
-            ]
-            .iter()
-            .any(|v| !v.is_finite() || *v < 0.0)
-        {
+        if !cfg.has_valid_draw_params() {
             return false;
         }
-        let (volume, t1, flow) = sample.inputs().unwrap();
-        let (last_volume, last_t1, last_flow) = self.sample.inputs().unwrap();
-        if sample.time == self.sample.time {
-            return t1 == last_t1 && flow == last_flow;
+        let Some(next) = sample.validated() else {
+            return false;
+        };
+        if !next.follows(self.sample) {
+            return false;
+        }
+        if next.time() == self.sample.time() {
+            return next.t1() == self.sample.t1() && next.flow() == self.sample.flow();
         }
 
-        let elapsed = (sample.time - self.sample.time).to_std().unwrap();
-        let integrated = flow * (elapsed.as_secs_f64() / 3600.0);
-        let behind = (volume - last_volume) - self.difference;
-        let pulse = volume - last_volume;
-        self.flow_since_pulse |= flow > 0.;
+        let elapsed = (next.time() - self.sample.time()).to_std().unwrap();
+        let integrated = next.flow() * (elapsed.as_secs_f64() / 3600.0);
+        let pulse = next.volume() - self.sample.volume();
+        let behind = pulse - self.difference;
+        self.flow_since_pulse |= next.flow() > 0.;
         let measured = if pulse > 0. && !self.flow_since_pulse {
             pulse
         } else {
@@ -87,26 +82,35 @@ impl Balance {
         if pulse > 0. {
             self.flow_since_pulse = false;
         }
-        let debit = measured.clamp((behind - STEP_L).max(0.0), (behind + STEP_L).max(0.0));
-        self.difference = (debit - behind).clamp(-STEP_L, STEP_L);
+        let debit = measured.clamp(
+            (behind - METER_STEP_LITRES).max(0.0),
+            (behind + METER_STEP_LITRES).max(0.0),
+        );
+        self.difference = (debit - behind).clamp(-METER_STEP_LITRES, METER_STEP_LITRES);
         self.litres = (self.litres - debit).max(0.0);
 
-        if flow > cfg.draw_flow_min {
+        if next.flow() > cfg.draw_flow_min {
             let start = self.draw.get_or_insert_with(|| DrawStart {
-                outlet: last_t1.max(t1),
+                outlet: if next.t1().celsius() >= self.sample.t1().celsius() {
+                    next.t1()
+                } else {
+                    self.sample.t1()
+                },
                 lower: match (self.last_lower, lower) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), Some(b)) => Some(if b.celsius() >= a.celsius() { b } else { a }),
                     (a, b) => a.or(b),
                 },
             });
             if let Some(now) = lower {
                 let reference = *start.lower.get_or_insert(now);
-                if reference - now > cfg.hwc_crash_threshold {
+                if reference.celsius() - now.celsius() > cfg.hwc_crash_threshold {
                     self.litres = self.litres.min(cfg.vol_above_hwc);
                 }
             }
-            let drop = start.outlet - t1;
-            if drop > 1.5 || (last_flow > cfg.draw_flow_min && t1 < OUTLET_CUTOFF_C) {
+            let drop = start.outlet.celsius() - next.t1().celsius();
+            if drop > 1.5
+                || (self.sample.flow() > cfg.draw_flow_min && next.t1().celsius() < OUTLET_CUTOFF_C)
+            {
                 self.litres = 0.0;
             } else if drop > 0.5 {
                 self.litres = self.litres.min(20.0);
@@ -115,7 +119,7 @@ impl Balance {
             self.draw = None;
         }
         self.last_lower = lower;
-        self.sample = sample;
+        self.sample = next;
         true
     }
 }
@@ -126,7 +130,7 @@ mod tests {
     use chrono::DateTime;
 
     fn cfg() -> DhwConfig {
-        crate::HubConfig::default().dhw
+        crate::config::HubConfig::default().dhw
     }
 
     fn row(ms: i64, volume: f64, flow: f64, t1: f64) -> MeterSample {
@@ -138,10 +142,14 @@ mod tests {
         }
     }
 
+    fn wt(c: f64) -> WaterTemp {
+        WaterTemp::new(c).unwrap()
+    }
+
     #[test]
     fn six_litre_draw_and_delayed_pulse_are_one_draw() {
         let cfg = cfg();
-        let mut b = Balance::new(row(0, 2000., 0., 45.), 100.).unwrap();
+        let mut b = Balance::new(row(0, 2000., 0., 45.).validated().unwrap(), 100.).unwrap();
         for (ms, expected) in [(7500, 98.5), (19_000, 96.2), (30_000, 94.)] {
             assert!(b.advance(row(ms, 2000., 720., 45.), None, &cfg));
             assert!((b.litres() - expected).abs() < 1e-10);
@@ -158,7 +166,8 @@ mod tests {
     #[test]
     fn low_flow_and_external_cap_do_not_wait_for_register() {
         let cfg = cfg();
-        let mut b = Balance::new(row(0, 0., 0., 45.), cfg.full_litres).unwrap();
+        let mut b =
+            Balance::new(row(0, 0., 0., 45.).validated().unwrap(), cfg.full_litres).unwrap();
         assert!(b.advance(row(25_000, 0., 72., 45.), None, &cfg));
         assert_eq!(b.litres(), cfg.full_litres - 0.5);
         b.cap(100.);
@@ -170,7 +179,7 @@ mod tests {
     #[test]
     fn missed_flow_is_bounded_by_one_register_step_from_anchor() {
         let cfg = cfg();
-        let mut b = Balance::new(row(0, 2000., 0., 45.), 100.).unwrap();
+        let mut b = Balance::new(row(0, 2000., 0., 45.).validated().unwrap(), 100.).unwrap();
         for i in 1..=4 {
             let advance = 10. * i as f64;
             assert!(b.advance(row(i * 10_000, 2000. + advance, 0., 45.), None, &cfg));
@@ -181,7 +190,7 @@ mod tests {
     #[test]
     fn flow_cannot_run_ahead_by_more_than_one_step() {
         let cfg = cfg();
-        let mut b = Balance::new(row(0, 0., 0., 45.), 100.).unwrap();
+        let mut b = Balance::new(row(0, 0., 0., 45.).validated().unwrap(), 100.).unwrap();
         for (ms, volume, flow, expected) in [
             (10_000, 0., 3600., 90.),
             (20_000, 0., 3600., 90.),
@@ -198,13 +207,14 @@ mod tests {
         let mut cfg = cfg();
         cfg.vol_above_hwc = 110.;
         cfg.hwc_crash_threshold = 4.;
-        let mut b = Balance::new(row(0, 0., 0., 45.), cfg.full_litres).unwrap();
-        assert!(b.advance(row(10_000, 0., 0., 45.), Some(46.), &cfg));
-        assert!(b.advance(row(20_000, 0., 360., 45.), Some(42.), &cfg));
+        let mut b =
+            Balance::new(row(0, 0., 0., 45.).validated().unwrap(), cfg.full_litres).unwrap();
+        assert!(b.advance(row(10_000, 0., 0., 45.), Some(wt(46.)), &cfg));
+        assert!(b.advance(row(20_000, 0., 360., 45.), Some(wt(42.)), &cfg));
         assert_eq!(b.litres(), cfg.full_litres - 1.);
-        assert!(b.advance(row(30_000, 0., 360., 45.), Some(41.), &cfg));
+        assert!(b.advance(row(30_000, 0., 360., 45.), Some(wt(41.)), &cfg));
         assert_eq!(b.litres(), 110.);
-        assert!(b.advance(row(40_000, 0., 360., 45.), Some(40.), &cfg));
+        assert!(b.advance(row(40_000, 0., 360., 45.), Some(wt(40.)), &cfg));
         assert_eq!(b.litres(), 109.);
     }
 
@@ -212,7 +222,7 @@ mod tests {
     fn outlet_caps_use_pre_draw_hot_outlet_and_strict_drop_thresholds() {
         let cfg = cfg();
         for (t1, expected) in [(44.5, 219.), (44.49, 20.), (43.5, 20.), (43.49, 0.)] {
-            let mut b = Balance::new(row(0, 0., 0., 45.), 220.).unwrap();
+            let mut b = Balance::new(row(0, 0., 0., 45.).validated().unwrap(), 220.).unwrap();
             assert!(b.advance(row(10_000, 0., 360., t1), None, &cfg));
             assert_eq!(b.litres(), expected);
             assert!(b.advance(row(20_000, 0., 360., t1), None, &cfg));
@@ -223,7 +233,7 @@ mod tests {
     #[test]
     fn sustained_outlet_cutoff_is_absolute_and_strict() {
         let cfg = cfg();
-        let mut b = Balance::new(row(0, 0., 0., 39.9), 100.).unwrap();
+        let mut b = Balance::new(row(0, 0., 0., 39.9).validated().unwrap(), 100.).unwrap();
         for (ms, flow, t1, expected) in [
             (10_000, 0., 39.9, 100.),
             (20_000, 360., 39.9, 99.),
@@ -241,38 +251,39 @@ mod tests {
     #[test]
     fn zero_is_not_missing_and_invalid_anchors_are_rejected() {
         let s = row(0, 0., 0., 45.);
-        let b = Balance::new(s, 0.).unwrap();
+        let v = s.validated().unwrap();
+        let b = Balance::new(v, 0.).unwrap();
         assert_eq!(b.litres(), 0.);
         for litres in [-1., f64::INFINITY, f64::NAN] {
-            assert!(Balance::new(s, litres).is_none());
+            assert!(Balance::new(v, litres).is_none());
         }
-        assert!(Balance::new(MeterSample { volume: None, ..s }, 0.).is_none());
+        assert!(MeterSample { volume: None, ..s }.validated().is_none());
     }
 
     #[test]
     fn rejects_bad_rows_without_consuming_time_volume_or_thermal_reference() {
         let cfg = cfg();
-        let mut b = Balance::new(row(0, 20., 0., 45.), 100.).unwrap();
+        let mut b = Balance::new(row(0, 20., 0., 45.).validated().unwrap(), 100.).unwrap();
         let last = row(10_000, 20., 360., 45.);
-        assert!(b.advance(last, Some(46.), &cfg));
+        assert!(b.advance(last, Some(wt(46.)), &cfg));
         let next = row(20_000, 20., 360., 45.);
-        for (bad, lower) in [
-            (row(35_001, 30., 360., 40.), None),
-            (row(9000, 20., 360., 45.), None),
-            (row(20_000, 19., 360., 45.), None),
-            (row(10_000, 30., 360., 45.), None),
-            (row(10_000, 20., 0., 45.), None),
-            (row(10_000, 20., 360., 43.), None),
-            (MeterSample { flow: None, ..next }, None),
-            (MeterSample { t1: None, ..next }, None),
-            (row(20_000, f64::NAN, 360., 45.), None),
-            (row(20_000, 20., -1., 45.), None),
-            (row(20_000, 20., 360., 0.), None),
-            (next, Some(f64::INFINITY)),
+        assert!(WaterTemp::new(f64::INFINITY).is_none());
+        for bad in [
+            row(35_001, 30., 360., 40.),
+            row(9000, 20., 360., 45.),
+            row(20_000, 19., 360., 45.),
+            row(10_000, 30., 360., 45.),
+            row(10_000, 20., 0., 45.),
+            row(10_000, 20., 360., 43.),
+            MeterSample { flow: None, ..next },
+            MeterSample { t1: None, ..next },
+            row(20_000, f64::NAN, 360., 45.),
+            row(20_000, 20., -1., 45.),
+            row(20_000, 20., 360., 0.),
         ] {
-            assert!(!b.advance(bad, lower, &cfg));
-            assert_eq!(b.sample().time, last.time);
-            assert_eq!(b.sample().inputs(), last.inputs());
+            assert!(!b.advance(bad, None, &cfg));
+            assert_eq!(b.sample().time(), last.time);
+            assert_eq!(b.sample().as_sample().inputs(), last.inputs());
             assert_eq!(b.litres(), 99.);
         }
         assert!(b.advance(row(35_000, 20., 360., 44.), None, &cfg));

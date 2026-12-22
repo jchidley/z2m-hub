@@ -1,11 +1,13 @@
-use crate::dhw_hot::{non_dhw, COMPRESSOR, OVERRUN};
+use crate::{
+    dhw_types::{is_non_dhw_status, COMPRESSOR, LIVE_METER_GAP, OVERRUN},
+    pg::query_status_history,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Serialize, Serializer};
 use tokio_postgres::GenericClient;
 
 const LOOKBACK: TimeDelta = TimeDelta::days(7);
 const RECENT: TimeDelta = TimeDelta::days(1);
-const METER_GAP: TimeDelta = TimeDelta::seconds(25);
 const STATUS_GAP: TimeDelta = TimeDelta::seconds(150);
 
 // Chrono's serde feature is not enabled in this binary.
@@ -59,7 +61,7 @@ fn heat_boundary(status: &[Status], now: DateTime<Utc>) -> (Option<DateTime<Utc>
         match value.as_deref() {
             Some(COMPRESSOR) => saw_compressor = true,
             Some(OVERRUN) if saw_compressor => (),
-            Some(value) if non_dhw(value) => {
+            Some(value) if is_non_dhw_status(value) => {
                 if saw_compressor {
                     heat_at = Some(*time);
                     saw_compressor = false;
@@ -169,7 +171,9 @@ fn summarize(
         observed_litres: 0.0,
         history_incomplete: status_incomplete
             || heat_at.is_none_or(|heat| meter.first().is_none_or(|row| row.time > heat))
-            || meter.last().is_none_or(|row| now - row.time > METER_GAP),
+            || meter
+                .last()
+                .is_none_or(|row| now - row.time > LIVE_METER_GAP),
         heat_at,
     };
     let mut zero = None;
@@ -177,7 +181,7 @@ fn summarize(
     for (i, row) in meter.iter().enumerate() {
         let flow = valid_flow(meter, i);
         let edge_good = previous.is_some_and(|(time, flow): (_, Option<f64>)| {
-            row.time - time <= METER_GAP && flow.is_some()
+            row.time - time <= LIVE_METER_GAP && flow.is_some()
         });
         if !edge_good || flow.is_none() {
             zero = None;
@@ -245,24 +249,15 @@ async fn meter(
 }
 
 pub(super) async fn read(
-    client: &impl tokio_postgres::GenericClient,
+    client: &(impl GenericClient + Sync),
     now: DateTime<Utc>,
 ) -> Result<History, tokio_postgres::Error> {
     let floor = now - LOOKBACK;
-    let status = client
-        .query(
-            "SELECT time, value FROM ebusd_poll_text
-             WHERE field='Statuscode' AND time BETWEEN $1 AND $2 ORDER BY time",
-            &[&floor, &now],
-        )
-        .await?
-        .iter()
-        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
-        .collect::<Result<Vec<Status>, tokio_postgres::Error>>()?;
+    let status = query_status_history(client, floor, now).await?;
     let (heat_at, incomplete) = heat_boundary(&status, now);
     let recent = now - RECENT;
     let since = heat_at
-        .map_or(recent, |heat| recent.min(heat - METER_GAP))
+        .map_or(recent, |heat| recent.min(heat - LIVE_METER_GAP))
         .max(floor);
     let history = summarize(&meter(client, since, now).await?, heat_at, incomplete, now);
     if history.last_likely_shower.is_none() && since > floor {

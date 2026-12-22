@@ -23,7 +23,7 @@ ssh jack@pi5data 'sudo journalctl -u z2m-hub -f'
 
 The only runtime secret is the PostgreSQL password. Never put it in TOML, source, command arguments or plaintext credential files.
 
-On Linux services, provision with `systemd-creds encrypt` and configure `LoadCredentialEncrypted=pgpassword:/etc/z2m-hub/pgpassword.encrypted`. Do not use plaintext `LoadCredential=`. [DatabaseConfig](../src/main.rs) reads the decrypted `$CREDENTIALS_DIRECTORY/pgpassword`; the application cannot verify how the blob was provisioned. A missing, unreadable or blank credential falls back to `PGPASSWORD`, allowed only as one-shot injection from `ak` on a trusted development machine.
+On Linux services, provision with `systemd-creds encrypt` and configure `LoadCredentialEncrypted=pgpassword:/etc/z2m-hub/pgpassword.encrypted`. Do not use plaintext `LoadCredential=`. [DatabaseConfig](../src/config.rs) reads the decrypted `$CREDENTIALS_DIRECTORY/pgpassword`; the application cannot verify how the blob was provisioned. A missing, unreadable or blank credential falls back to `PGPASSWORD`, allowed only as one-shot injection from `ak` on a trusted development machine.
 
 Replacing the blob does not rotate the database role password. Coordinate rotation with the database owner and other consumers. Apply the same restart guard as a binary release.
 

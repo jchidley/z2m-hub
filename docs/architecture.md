@@ -6,12 +6,20 @@
 
 | Component | Responsibility |
 |---|---|
-| [main.rs](../src/main.rs) | Startup, routes, embedded `HOME_PAGE`, protocol clients, charge transitions in `apply_dhw_sample` and checkpoints in `write_dhw_to_pg` |
+| [main.rs](../src/main.rs) | Startup wiring and task supervision |
+| [config.rs](../src/config.rs) | TOML loading, defaults and database credential resolution |
+| [ebus.rs](../src/ebus.rs) | `WaterTemp`, `ChargeStatus`, eBUS TCP client and reply parsing |
+| [pg.rs](../src/pg.rs) | `PgAccess`, `ReconnectingPg`, SQL helpers, tank probes and `write_dhw_to_pg` |
+| [http.rs](../src/http.rs) | Routes, embedded [dashboard.html](../src/dashboard.html) and heating proxy |
+| [z2m.rs](../src/z2m.rs) | Zigbee2MQTT WebSocket loop, topic cache, motion timer and command publishing |
 | [lighting.rs](../src/lighting.rs) | `AutomationState`: shared motion deadline, per-relay overrides, command feedback and ambient light |
+| [dhw.rs](../src/dhw.rs) | `DhwState`, `ChargePhase`, charge transitions in `apply_dhw_sample` and tracking loop |
+| [dhw_types.rs](../src/dhw_types.rs) | Shared DHW constants, `MeterSample`, `ValidMeterSample`, `RegisteredMeterSample` and status predicates |
 | [dhw_draw.rs](../src/dhw_draw.rs) | One measured draw balance shared by live tracking and replay |
 | [dhw_hot.rs](../src/dhw_hot.rs) | Verify archived hot references and replay continuous draws |
 | [dhw_gap.rs](../src/dhw_gap.rs) | Meter validity, saved-checkpoint bounds and cumulative-register recovery |
 | [dhw_history.rs](../src/dhw_history.rs) | Read-only draw history and likely showers, independent of the estimator |
+| [pg_tests.rs](../src/pg_tests.rs) | Ignored disposable TimescaleDB integration tests |
 
 HTTP and background tasks share mutex-protected automation state, `DhwState` and the `z2m_state` topic cache. HTTP handlers and automations publish `Z2mMessage` commands through a broadcast channel. One WebSocket writer sends commands and bridge probes. Only device reports update confirmed state.
 

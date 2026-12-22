@@ -10,21 +10,21 @@ Each leaf heading maps to registered Rust tests on its `Tests:` line. Use `cargo
 
 For a witnessed warm charge ending without overlap with a draw, interpolate between unchanged prior litres (sharp gap) and the 177 L partial-credit ceiling (dissolved gap). Check both boundaries, midpoint, and a prior balance above the ceiling.
 
-Tests: `tests::partial_credit_interpolates_but_never_claims_calibrated_full`
+Tests: `dhw::tests::partial_credit_interpolates_but_never_claims_calibrated_full`
 
 ### Remaining stays within zero and full capacity for valid inputs
 
-Tests: `tests::prop::no_crossover_remaining_bounded`
+Tests: `dhw::tests::prop::no_crossover_remaining_bounded`
 
 ### Increasing only the temperature gap cannot increase remaining litres
 
-Tests: `tests::prop::no_crossover_monotonic_in_gap`
+Tests: `dhw::tests::prop::no_crossover_monotonic_in_gap`
 
 ## DHW charge completion
 
 The source-timestamped loop tests cover a hot crossover during a real DHW cycle, draws before completion, missing heat evidence, partial completion with a coincident meter step, and rejection of a cold relative crossover.
 
-Tests: `tests::partial_end_with_meter_step_and_cool_crossover_cannot_invent_a_refill`
+Tests: `dhw::tests::partial_end_with_meter_step_and_cool_crossover_cannot_invent_a_refill`
 
 ## DHW draw tracking
 
@@ -46,27 +46,27 @@ Cooling affects effective top temperature, not litres.
 
 ### No charge end time leaves state unchanged
 
-Tests: `tests::standby_decay_no_charge_end_time_is_noop`
+Tests: `dhw::tests::standby_decay_no_charge_end_time_is_noop`
 
 ### Two hours cools the top at the configured rate and marks standby
 
-Tests: `tests::standby_decay_at_exact_two_hours_marks_standby`
+Tests: `dhw::tests::standby_decay_at_exact_two_hours_marks_standby`
 
 ### Cooling below the reduced temperature triggers standby even before two hours
 
-Tests: `tests::standby_decay_below_reduced_t1_sets_standby`
+Tests: `dhw::tests::standby_decay_below_reduced_t1_sets_standby`
 
 ### A recent full charge above the reduced threshold stays full
 
-Tests: `tests::standby_decay_under_2h_preserves_full_state`
+Tests: `dhw::tests::standby_decay_under_2h_preserves_full_state`
 
 ### Neither standby rule overwrites active charging states
 
-Tests: `tests::standby_decay_does_not_override_charging_state_after_two_hours`
+Tests: `dhw::tests::standby_decay_does_not_override_charging_state_after_two_hours`
 
 ### Effective top temperature never rises during standby
 
-Tests: `tests::prop::standby_decay_t1_never_increases`
+Tests: `dhw::tests::prop::standby_decay_t1_never_increases`
 
 ## Motion lighting automation
 
@@ -76,37 +76,37 @@ Inject reports, inspect outbound commands and dashboard state, and advance Tokio
 
 Either sensor can start the pair at the inclusive 35 lx threshold. A recorded miss at 34 lx now starts both lights. No usable reading, a bright reading, or non-boolean occupancy must not start it. Lux-only reports can supply the measurement for a subsequent motion report from that sensor. If a relay is already ON at startup, a fresh dark reading can still establish darkness; a reading above the cut-off cannot.
 
-Tests: `tests::either_dark_sensor_turns_on_both_lights_including_at_threshold`, `tests::idle_motion_needs_boolean_occupancy_and_a_dark_reading_from_that_sensor`, `tests::previously_skipped_34_lux_motion_starts_both_lights`, `tests::fresh_dark_motion_can_start_the_pair_with_one_lamp_already_on_at_boot`
+Tests: `z2m::tests::either_dark_sensor_turns_on_both_lights_including_at_threshold`, `z2m::tests::idle_motion_needs_boolean_occupancy_and_a_dark_reading_from_that_sensor`, `z2m::tests::previously_skipped_34_lux_motion_starts_both_lights`, `z2m::tests::fresh_dark_motion_can_start_the_pair_with_one_lamp_already_on_at_boot`
 
 ### Motion keeps both lights on without flicker
 
 An occupied report from the other sensor extends the shared deadline even when the lit area reads bright. The hub must not send another ON to a confirmed lamp or an early OFF at the old deadline. The timer turns the pair off once, and OFF acknowledgements do not start manual overrides.
 
-Tests: `tests::motion_from_the_other_sensor_extends_the_shared_timeout_without_flicker`, `tests::actual_timer_loop_sends_both_offs_once_at_the_exact_deadline`
+Tests: `z2m::tests::motion_from_the_other_sensor_extends_the_shared_timeout_without_flicker`, `z2m::tests::actual_timer_loop_sends_both_offs_once_at_the_exact_deadline`
 
 ### Manual off preserves the other light and its timer
 
 An unexpected wall OFF preserves the sibling's auto-off and starts a five-minute OFF override only on the switched light. Duplicate OFF reports do not extend it. At expiry the switched lamp only rejoins if the shared motion window is still active.
 
-Tests: `tests::wall_off_does_not_strand_the_other_light_or_restart_without_motion`, `tests::a_manual_off_rejoins_only_if_the_shared_motion_window_is_still_active`
+Tests: `z2m::tests::wall_off_does_not_strand_the_other_light_or_restart_without_motion`, `z2m::tests::a_manual_off_rejoins_only_if_the_shared_motion_window_is_still_active`
 
 ### Manual on has its own timeout
 
 A wall ON without active motion times out after five minutes even if state is repeated. An explicit dashboard ON starts the same override even if the light was already on under automation. Light from a manually switched lamp must not replace the cached ambient reading.
 
-Tests: `tests::a_wall_on_times_out_and_duplicate_reports_do_not_extend_it`, `tests::dashboard_on_gets_its_own_timeout_even_if_automation_already_turned_it_on`, `tests::manual_lamp_light_does_not_replace_the_dark_ambient_sample`
+Tests: `z2m::tests::a_wall_on_times_out_and_duplicate_reports_do_not_extend_it`, `z2m::tests::dashboard_on_gets_its_own_timeout_even_if_automation_already_turned_it_on`, `z2m::tests::manual_lamp_light_does_not_replace_the_dark_ambient_sample`
 
 ### Command feedback cannot overwrite a recent action
 
 A genuine dashboard OFF takes precedence immediately, even inside the automatic ON guard. An early OFF report after automatic ON can request only one retry and must not undo a confirmed ON on the dashboard. A changed OFF outside the guard can start a manual override.
 
-Tests: `tests::dashboard_off_takes_precedence_during_the_automatic_on_guard`, `tests::early_off_is_retried_once_and_does_not_replace_a_confirmed_on`
+Tests: `z2m::tests::dashboard_off_takes_precedence_during_the_automatic_on_guard`, `z2m::tests::early_off_is_retried_once_and_does_not_replace_a_confirmed_on`
 
 ### Retained and partial reports do not invent a manual action
 
 First relay reports establish state without starting a manual timeout; partial reports cannot clear a usable ON/OFF. The dashboard-only top landing has no motion or manual timeout. On reconnect, a subsequent motion report can repair a missed ON without resending it to the confirmed sibling.
 
-Tests: `tests::initial_and_partial_light_reports_do_not_create_manual_actions_or_lose_state`, `tests::reconnect_snapshots_do_not_invent_manual_actions_and_motion_repairs_a_missed_on`
+Tests: `z2m::tests::initial_and_partial_light_reports_do_not_create_manual_actions_or_lose_state`, `z2m::tests::reconnect_snapshots_do_not_invent_manual_actions_and_motion_repairs_a_missed_on`
 
 ## Zigbee stream recovery
 
@@ -114,151 +114,151 @@ Tests: `tests::initial_and_partial_light_reports_do_not_create_manual_actions_or
 
 A fresh device event postpones the idle probe. A bridge reply keeps a quiet session connected. Without a fresh event the controller reconnects, even if Pongs still arrive, then processes motion and sends commands on the new socket.
 
-Tests: `tests::quiet_z2m_session_probes_and_reconnects_only_without_fresh_events`
+Tests: `z2m::tests::quiet_z2m_session_probes_and_reconnects_only_without_fresh_events`
 
 ## HTTP API
 
 ### Toggle on a cached ON publishes and returns OFF
 
-Tests: `tests::light_toggle_uses_cached_on_state_to_send_off`
+Tests: `http::tests::light_toggle_uses_cached_on_state_to_send_off`
 
 ### Toggle without cached state assumes OFF and sends ON
 
-Tests: `tests::light_toggle_assumes_off_when_cache_is_missing`
+Tests: `http::tests::light_toggle_assumes_off_when_cache_is_missing`
 
 ### Toggle with malformed cached state assumes OFF and sends ON
 
-Tests: `tests::light_toggle_treats_malformed_cached_state_as_off`
+Tests: `http::tests::light_toggle_treats_malformed_cached_state_as_off`
 
 ### Unknown light commands fail without publishing Zigbee traffic
 
-Tests: `tests::unknown_light_commands_fail_without_publishing`
+Tests: `http::tests::unknown_light_commands_fail_without_publishing`
 
 ### Explicit on and off publish once to `{light}/set` and return the intended state
 
-Tests: `tests::light_on_and_off_publish_requested_state_for_known_lights`
+Tests: `http::tests::light_on_and_off_publish_requested_state_for_known_lights`
 
 ### List every configured light and report missing states as off
 
-Tests: `tests::lights_state_reports_missing_cache_entries_as_off`
+Tests: `http::tests::lights_state_reports_missing_cache_entries_as_off`
 
 ### Report missing or malformed state fields as off
 
-Tests: `tests::lights_state_treats_malformed_cached_state_as_off`
+Tests: `http::tests::lights_state_treats_malformed_cached_state_as_off`
 
 ### Hot water mirrors litres, temperatures, charge state and crossover
 
-Tests: `tests::hot_water_endpoint_returns_the_current_dhw_snapshot`
+Tests: `http::tests::hot_water_endpoint_returns_the_current_dhw_snapshot`
 
 ### Stale meter data
 
 Return null litres and top temperature with `multical_stale = true`. Preserve live `hwc_storage` and the last meter timestamp.
 
-Tests: `tests::hot_water_endpoint_marks_multical_values_unknown_when_telemetry_is_stale`
+Tests: `http::tests::hot_water_endpoint_marks_multical_values_unknown_when_telemetry_is_stale`
 
 ### Combined DHW status
 
 Merge eBUS mode and status with cool but valid `dhw_t1` from an injected PostgreSQL reader.
 
-Tests: `tests::dhw_status_combines_ebusd_and_db_readings_into_one_snapshot`
+Tests: `http::tests::dhw_status_combines_ebusd_and_db_readings_into_one_snapshot`
 
 ### Failed upstream reads
 
 DHW status retains `ok: true` with null unavailable outlet and cylinder temperatures, not zero.
 
-Tests: `tests::dhw_status_falls_back_to_safe_defaults_when_upstream_reads_fail`
+Tests: `http::tests::dhw_status_falls_back_to_safe_defaults_when_upstream_reads_fail`
 
 ### Boost returns `ok: true` only for `done` after `write -c 700 HwcSFMode load`
 
-Tests: `tests::dhw_boost_returns_ok_true_only_for_done`
+Tests: `http::tests::dhw_boost_returns_ok_true_only_for_done`
 
 ### Unexpected Boost replies return `ok: false` with the reply as error text
 
-Tests: `tests::dhw_boost_unexpected_replies_include_ok_false_and_reply_text`
+Tests: `http::tests::dhw_boost_unexpected_replies_include_ok_false_and_reply_text`
 
 ### Boost transport failures return `ok: false` with a nonempty error
 
-Tests: `tests::dhw_boost_transport_failures_include_ok_false_and_error_text`
+Tests: `http::tests::dhw_boost_transport_failures_include_ok_false_and_error_text`
 
 ### Malformed target and storage readings
 
 Default target to 0.0 and storage to null independently. Preserve valid `sfmode`, `return_temp`, charging and `t1_hot`.
 
-Tests: `tests::dhw_status_malformed_numeric_replies_default_only_the_affected_fields`
+Tests: `http::tests::dhw_status_malformed_numeric_replies_default_only_the_affected_fields`
 
 ### Cache slashless non-bridge topics for dashboard reads and toggles
 
-Tests: `tests::slashless_non_bridge_topics_are_cached_for_dashboard_decisions`
+Tests: `z2m::tests::slashless_non_bridge_topics_are_cached_for_dashboard_decisions`
 
 ### Exclude bridge and nested Zigbee topics from device state
 
-Tests: `tests::bridge_and_nested_topics_are_not_cached_as_device_state`
+Tests: `z2m::tests::bridge_and_nested_topics_are_not_cached_as_device_state`
 
 ### New device reports replace older cached payloads
 
 Preserve usable relay state across partial updates and the command guard.
 
-Tests: `tests::slashless_non_bridge_topics_overwrite_older_cached_state`
+Tests: `z2m::tests::slashless_non_bridge_topics_overwrite_older_cached_state`
 
 ### Malformed Zigbee JSON leaves cache and automation state unchanged
 
-Tests: `tests::malformed_zigbee_json_leaves_cached_state_unchanged`
+Tests: `z2m::tests::malformed_zigbee_json_leaves_cached_state_unchanged`
 
 ## PostgreSQL interface
 
 ### `query_pg_f64` returns `(0.0, "")` on transport failure
 
-Tests: `tests::query_fallback_returns_zero_defaults_on_transport_failure`
+Tests: `pg::tests::query_fallback_returns_zero_defaults_on_transport_failure`
 
 ### `ReconnectingPg` reads return `(0.0, "")` on connect failure
 
-Tests: `tests::reconnecting_reader_returns_zero_defaults_when_connect_fails`
+Tests: `pg::tests::reconnecting_reader_returns_zero_defaults_when_connect_fails`
 
 ### Reconnecting writes log connection failures and return without stopping the loop
 
-Tests: `tests::reconnecting_writer_ignores_connect_failures_before_a_session_exists`
+Tests: `pg::tests::reconnecting_writer_ignores_connect_failures_before_a_session_exists`
 
 ### Write row maps all DHW columns
 
 Check PostgreSQL types and values projected from `DhwState`, including `model_version = 4`.
 
-Tests: `tests::dhw_write_row_maps_all_dhw_columns_from_state`
+Tests: `pg::tests::dhw_write_row_maps_all_dhw_columns_from_state`
 
 ### `bottom_zone_hot` requires storage above 30°C and is NULL without a reading
 
-Tests: `tests::bottom_zone_hot_threshold_at_thirty_degrees`
+Tests: `pg::tests::bottom_zone_hot_threshold_at_thirty_degrees`
 
 ### Charge state strings
 
 Persist `full`, `partial`, `standby`, `charging_below` and `charging_uniform` exactly.
 
-Tests: `tests::dhw_write_row_encodes_all_charge_states_correctly`
+Tests: `pg::tests::dhw_write_row_encodes_all_charge_states_correctly`
 
 ### Log write failures without stopping the caller
 
-Tests: `tests::write_failure_does_not_stop_the_caller`
+Tests: `pg::tests::write_failure_does_not_stop_the_caller`
 
 ### Log dead transport errors without stopping the writer’s caller
 
-Tests: `tests::write_to_unreachable_server_does_not_stop_the_caller`
+Tests: `pg::tests::write_to_unreachable_server_does_not_stop_the_caller`
 
 ## DHW autoload
 
 ### In-range recommendations select `max(current, recommended)`
 
-Tests: `tests::autoload_applies_max_when_in_sane_range`
+Tests: `dhw::tests::autoload_applies_max_when_in_sane_range`
 
 ### Out-of-range recommendations return `None`
 
-Tests: `tests::autoload_rejects_outside_sane_bounds`
+Tests: `dhw::tests::autoload_rejects_outside_sane_bounds`
 
 ### Accept exact `full_litres_min` and `full_litres_max`
 
-Tests: `tests::autoload_accepts_at_exact_boundaries`
+Tests: `dhw::tests::autoload_accepts_at_exact_boundaries`
 
 ### Autoload never decreases current capacity
 
-Tests: `tests::prop::autoload_never_decreases_current`
+Tests: `dhw::tests::prop::autoload_never_decreases_current`
 
 ## DHW loop orchestration
 
@@ -268,7 +268,7 @@ A qualifying witnessed charge yields 220 L. Six litres of flow before the first 
 
 A duplicate sample and a subsequent 10 L register step must leave 214 L; check the draw-end checkpoint and the live API. A flat idle tick requests no write. A request-only boost cannot refill the tank.
 
-Tests: `tests::small_draw_during_charge_and_bus_dropout_reaches_the_phone_once`
+Tests: `dhw::tests::small_draw_during_charge_and_bus_dropout_reaches_the_phone_once`
 
 ### Hot lower-probe recovery
 
@@ -282,61 +282,61 @@ Tests: `dhw_hot::tests::replay_debits_before_confirmation_and_during_lower_gap_w
 
 Missing, aged or invalid meter samples, backward/reset registers, and a source-time gap invalidate the old point. A missing heat read breaks charge continuity immediately; a prolonged heat outage also invalidates the balance.
 
-Tests: `tests::invalid_or_discontinuous_inputs_never_resume_the_old_point`
+Tests: `dhw::tests::invalid_or_discontinuous_inputs_never_resume_the_old_point`
 
 ### An invalidation survives a failed write
 
 A failed revocation remains pending even without telemetry. Once saved, do not write repeated idle NULL markers.
 
-Tests: `tests::failed_invalidation_is_retried_even_without_telemetry`
+Tests: `dhw::tests::failed_invalidation_is_retried_even_without_telemetry`
 
 ## Heating proxy
 
 ### Relay successful upstream JSON unchanged
 
-Tests: `tests::heating_proxy_passes_success_json_through_unchanged`
+Tests: `http::tests::heating_proxy_passes_success_json_through_unchanged`
 
 ### Action transport and JSON errors return `{"ok":false,"error":…}`
 
-Tests: `tests::heating_proxy_mode_errors_include_ok_false`
+Tests: `http::tests::heating_proxy_mode_errors_include_ok_false`
 
 ### Status errors return `{"error":…}` without `ok`
 
-Tests: `tests::heating_proxy_status_errors_omit_ok_false`
+Tests: `http::tests::heating_proxy_status_errors_omit_ok_false`
 
 ### Status uses upstream `GET /status` and returns the JSON unchanged
 
-Tests: `tests::heating_status_calls_upstream_status_with_get`
+Tests: `http::tests::heating_status_calls_upstream_status_with_get`
 
 ### Invalid status JSON keeps the status error shape
 
-Tests: `tests::heating_status_invalid_json_keeps_status_error_shape`
+Tests: `http::tests::heating_status_invalid_json_keeps_status_error_shape`
 
 ### Explicit heating actions only
 
 Preview, trial start and hand-back POST to their dedicated upstream routes. No free-form mode names or legacy combined-control commands may cross the action boundary.
 
-Tests: `tests::heating_actions_call_only_trial_endpoints`
+Tests: `http::tests::heating_actions_call_only_trial_endpoints`
 
 ### Unconfirmed actions report failure
 
 The Rust relay must report invalid JSON as a failure without retrying. The embedded dashboard regression (`node tests/dhw-dashboard.mjs`) checks that a bare success, wrong action, incomplete read-backs or controller-reported failure cannot produce **Hand-back verified**. After ambiguity the phone polls status, not another actuator POST. A verified receipt allows the start control again.
 
-Tests: `tests::heating_handback_invalid_json_is_not_success`
+Tests: `http::tests::heating_handback_invalid_json_is_not_success`
 
 ## Config loading
 
 ### Missing TOML uses built-in DHW defaults and PostgreSQL hostname
 
-Tests: `tests::missing_config_file_falls_back_to_built_in_defaults`
+Tests: `config::tests::missing_config_file_falls_back_to_built_in_defaults`
 
 ### Required DHW fields alone use default bounds and PostgreSQL hostname
 
-Tests: `tests::partial_config_uses_serde_defaults_for_sane_bounds`
+Tests: `config::tests::partial_config_uses_serde_defaults_for_sane_bounds`
 
 ### Malformed TOML falls back to built-in defaults
 
-Tests: `tests::invalid_config_falls_back_to_built_in_defaults`
+Tests: `config::tests::invalid_config_falls_back_to_built_in_defaults`
 
 ## Password resolution
 
@@ -344,71 +344,71 @@ See [credential policy](../docs/operations.md#credentials).
 
 ### Read `$CREDENTIALS_DIRECTORY/pgpassword` when available
 
-Tests: `tests::systemd_credential_is_used_when_available`
+Tests: `config::tests::systemd_credential_is_used_when_available`
 
 ### Systemd credential takes precedence over `PGPASSWORD`
 
-Tests: `tests::systemd_credential_takes_precedence_over_pgpassword`
+Tests: `config::tests::systemd_credential_takes_precedence_over_pgpassword`
 
 ### Include the resolved `password=` in the connection string
 
-Tests: `tests::connection_string_includes_resolved_password`
+Tests: `config::tests::connection_string_includes_resolved_password`
 
 ### Blank systemd credential falls back to `PGPASSWORD`
 
-Tests: `tests::blank_systemd_credential_falls_back_to_pgpassword`
+Tests: `config::tests::blank_systemd_credential_falls_back_to_pgpassword`
 
 ### Missing or unreadable credential falls back to `PGPASSWORD`
 
-Tests: `tests::missing_systemd_credential_file_falls_back_to_pgpassword`
+Tests: `config::tests::missing_systemd_credential_file_falls_back_to_pgpassword`
 
 ### Without either source omit `password=` from the connection string
 
 Clear ambient `PGPASSWORD` in the fixture.
 
-Tests: `tests::connection_string_omits_password_when_none_resolved`
+Tests: `config::tests::connection_string_omits_password_when_none_resolved`
 
 ## eBUS interface
 
 ### A valid six-field `Status01` ending in `;hwc` reports charging even without `load`
 
-Tests: `tests::status01_hwc_suffix_marks_charging`
+Tests: `ebus::tests::status01_hwc_suffix_marks_charging`
 
 ### `load` alone marks the Boost UI as charging, not the physical estimator
 
-Tests: `tests::pump_off_does_not_indicate_a_charge`
+Tests: `ebus::tests::pump_off_does_not_indicate_a_charge`
 
 ### Tank temperatures and heating-circuit readings are independent
 
 The two tank endpoints return each probe’s own source timestamp without connecting to eBUS. The dashboard’s circuit endpoint sends only the two commands needed for Boost and DHW circuit status. The dashboard JavaScript test also covers a stalled circuit or bottom request, old or missing probe readings, relative age at minute, hour and day boundaries, and showing a probe-specific age only when that probe reaches two minutes.
 
-Tests: `tests::tank_temperature_http_reads_each_probe_without_ebus`, `tests::dhw_circuit_reads_only_charge_mode_and_circuit_status`
+Tests: `http::tests::tank_temperature_http_reads_each_probe_without_ebus`, `http::tests::dhw_circuit_reads_only_charge_mode_and_circuit_status`
 
 ### Unavailable circuit temperatures are not zero
 
 Missing or invalid flow and return readings are null independently. The phone shows the circuit line only when Status01 confirms the pump is in DHW mode, not for a load request alone.
 
-Tests: `tests::unavailable_circuit_temperatures_are_not_zero`
+Tests: `ebus::tests::unavailable_circuit_temperatures_are_not_zero`
 
 ### Storage helper rejects unusable readings
 
 Only accept numeric `HwcStorageTemp` strictly between 0 and 100°C, excluding float32 subnormal-scale values. Reject failed or malformed reads.
 
-Tests: `tests::storage_helper_rejects_unusable_readings`
+Tests: `ebus::tests::storage_helper_rejects_unusable_readings`
 
 ### Charging helper reads physical pump mode
 
 Only valid pump state `hwc` reports DHW charging to the estimator. Valid non-DHW pump states report idle, even with an outstanding boost request. Malformed telemetry is unknown.
 
-Tests: `tests::charging_helper_reads_physical_pump_mode`
+Tests: `ebus::tests::charging_helper_reads_physical_pump_mode`
 
 ### Send one newline-terminated command and trim surrounding reply whitespace
 
-Tests: `tests::ebusd_command_sends_one_newline_terminated_request_and_trims_the_reply`
+Tests: `ebus::tests::ebusd_command_sends_one_newline_terminated_request_and_trims_the_reply`
 
 ### Half-close the TCP write side before waiting for the ebusd reply
 
-Tests: `tests::ebusd_command_closes_the_write_side_before_waiting_for_the_reply`
+Tests: `ebus::tests::ebusd_command_closes_the_write_side_before_waiting_for_the_reply`
 
 ## Live DHW gap recovery
 
@@ -432,31 +432,31 @@ Use a **disposable TimescaleDB on loopback**, never the service database. Seed `
 
 Replay a shower preceding a compressor hand-off and a smaller complete draw afterward with transaction-local tables matching sampled integer flow and real T2. The after-heat window includes only the small draw, but the shower remains independently available.
 
-Tests: `tests::pg_draw_history_uses_source_times_and_keeps_preheat_shower`
+Tests: `pg_tests::pg_draw_history_uses_source_times_and_keeps_preheat_shower`
 
 ### NULL invalidation uses the existing hypertable
 
 Write a NULL marker after a numeric row in a transaction on the seeded TimescaleDB hypertable. A latest-row query must select the marker, not the number. This fixture executes SQL, not a scheduler.
 
-Tests: `tests::pg_invalidation_marker_is_authoritative_on_hypertable`
+Tests: `pg_tests::pg_invalidation_marker_is_authoritative_on_hypertable`
 
 ### Newest meter row distinguishes missing volume from zero
 
 An older numeric register does not stand in for a newest NULL. A measured zero with valid temperature and flow remains valid; a failed register conversion makes the read unavailable.
 
-Tests: `tests::pg_meter_null_zero_and_conversion_failure`
+Tests: `pg_tests::pg_meter_null_zero_and_conversion_failure`
 
 ### Live gap recovery reports a range and independent charge dates
 
 Replay the overnight/shower pattern through real SQL and the API view, including slow yield polling and one invalid lower value. The result is a range, not a point, and disappears when stale; changed yield or live DHW heating makes it unavailable. Independent heating and verified-full dates remain distinct.
 
-Tests: `tests::pg_gap_reconciles_an_overnight_shower_without_a_live_point`
+Tests: `pg_tests::pg_gap_reconciles_an_overnight_shower_without_a_live_point`
 
 ### Restart folds the cumulative register forward from a verified archived charge
 
 An old NULL checkpoint, missing intermediate flow, and meter and status gaps prevent a point but not a register-based range. A later pulse reduces the range once despite a brief live eBUS miss. Fresh archived heat observations also support a range when live eBUS misses; stale archive evidence or active live DHW does not. A 40-second-old register is still usable as a range, not as a point. Stale endpoints, a draw or a hole in the full-charge proof, incomplete later heating, changed heat yield or observed register reversal cannot support the range.
 
-Tests: `tests::pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter`
+Tests: `pg_tests::pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter`
 
 ### Dated restart gap replays
 
@@ -464,13 +464,13 @@ November 28 yields a 147–157 L range. June 19 yields unknown until a newly tra
 
 The November fixture tests missing history, measured advance, reset, reheat, cooling and NULL invalidation separately. An intervening cold sample also clears the live restart range even if the outlet warms again by the final row. The June fixture verifies the 100 L advance does not become a point and the new charge writes 220 L.
 
-Tests: `tests::pg_november_restart_supports_a_range_but_never_a_point`, `tests::pg_june_restart_stays_unknown_until_a_new_verified_full_charge`
+Tests: `pg_tests::pg_november_restart_supports_a_range_but_never_a_point`, `pg_tests::pg_june_restart_stays_unknown_until_a_new_verified_full_charge`
 
 ### Tank display skips invalid samples and keeps each probe’s time
 
 The top and bottom SQL queries find the newest usable observation no more than one hour old, including when newer rows are NULL, nonfinite, bogus, future-dated or for another field. A missing bottom reading does not remove the top reading.
 
-Tests: `tests::pg_tank_probes_return_latest_usable_source_timestamps_independently`
+Tests: `pg_tests::pg_tank_probes_return_latest_usable_source_timestamps_independently`
 
 ### Latest hot outlet temperature must be usable
 
@@ -478,34 +478,34 @@ Read the newest row of a transaction-local Multical table with a PostgreSQL `rea
 
 A NULL above an older valid temperature must have no measurement timestamp. Reject zero, negative, denormal, nonfinite and boiling temperatures; preserve a cool valid reading and its timestamp.
 
-Tests: `tests::pg_latest_hot_outlet_temperature_must_be_usable`
+Tests: `pg_tests::pg_latest_hot_outlet_temperature_must_be_usable`
 
 ### Decode a real meter row
 
 Expect a plausible `f64` temperature and RFC 3339 time. The test only checks the timestamp for positive values; zero can also signal the helper’s fallback.
 
-Tests: `tests::pg_row_decoding_returns_f64_and_timestamp`
+Tests: `pg_tests::pg_row_decoding_returns_f64_and_timestamp`
 
 ### INSERT includes explicit time column
 
 The writer must supply `now()`. The test checks recency, which alone cannot distinguish an explicit timestamp from a server default.
 
-Tests: `tests::pg_insert_includes_explicit_time_column`
+Tests: `pg_tests::pg_insert_includes_explicit_time_column`
 
 ### Decode all nine `dhw` columns
 
 Check TIMESTAMPTZ, FLOAT8, INTEGER, TEXT and BOOLEAN values against the supplied state.
 
-Tests: `tests::pg_insert_column_types_match_schema`
+Tests: `pg_tests::pg_insert_column_types_match_schema`
 
 ### Consecutive writes produce distinct rows
 
 Read both rows before rollback. PostgreSQL `now()` uses transaction start, so timestamps may coincide.
 
-Tests: `tests::pg_consecutive_writes_produce_distinct_rows`
+Tests: `pg_tests::pg_consecutive_writes_produce_distinct_rows`
 
 ### Seeded round trip
 
 Read `multical`, `dhw` and `dhw_capacity`, then round-trip `remaining_litres` exactly within a transaction. Non-negative fallback values alone do not prove the seed reads succeeded.
 
-Tests: `tests::pg_end_to_end_seeded_integration`
+Tests: `pg_tests::pg_end_to_end_seeded_integration`

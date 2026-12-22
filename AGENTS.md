@@ -9,7 +9,7 @@ Before substantive changes, read [architecture and constraints](docs/architectur
 - Build and test: `cargo check --locked` and `cargo test --locked`.
 - Dashboard changes: also run `node tests/dhw-dashboard.mjs`. Keep the UI usable at 320 px without internet access.
 - For a focused check after [test spec](tests/specs.md) edits: `cargo test --locked every_leaf_test_spec_names_a_registered_test`. The full suite includes it.
-- For protocol tests, inject ephemeral loopback endpoints as in `serve_heating_fixture` and `spawn_ebusd_test_server` in [src/main.rs](src/main.rs). [Disposable TimescaleDB tests](tests/specs.md#real-postgresql-integration) run separately.
+- For protocol tests, inject ephemeral loopback endpoints as in `serve_heating_fixture` in [src/http.rs](src/http.rs) and `spawn_ebusd_test_server` in [src/ebus.rs](src/ebus.rs). [Disposable TimescaleDB tests](tests/specs.md#real-postgresql-integration) run separately.
 
 ## Operational boundaries
 

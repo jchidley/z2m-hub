@@ -1,6 +1,6 @@
 # API and protocols
 
-[Routes and embedded dashboard](../src/main.rs) are served over HTTP on the household LAN. `GET /` shows the hot-water card, lights, last likely shower and Boost, room comfort, draws and a contextual space-heating control.
+[Routes](../src/http.rs) and [embedded dashboard](../src/dashboard.html) are served over HTTP on the household LAN. `GET /` shows the hot-water card, lights, last likely shower and Boost, room comfort, draws and a contextual space-heating control.
 
 ## Hot water
 

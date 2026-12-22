@@ -1,70 +1,20 @@
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::Serialize;
 use tokio_postgres::GenericClient;
 
-use crate::{plausible_water_temp, ChargeStatus, StorageTemp};
-
-pub(crate) const POLL_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
-pub(crate) const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+use crate::{
+    config::DhwConfig,
+    dhw_types::{
+        is_non_dhw_normal, is_non_dhw_status, LitresRange, MeterSample, RegisteredMeterSample,
+        ValidMeterSample, LIVE_METER_GAP, METER_STEP_LITRES, OUTLET_CUTOFF_C,
+    },
+    ebus::{ChargeStatus, WaterTemp},
+    pg::{query_meter_window, query_status_history, query_storage_history},
+};
 
 const METER_HISTORY_GAP: TimeDelta = TimeDelta::seconds(15);
-const LIVE_METER_GAP: TimeDelta = TimeDelta::seconds(25);
-const RANGE_METER_AGE: TimeDelta = TimeDelta::seconds(60);
 const THERMAL_HISTORY_GAP: TimeDelta = TimeDelta::seconds(60);
 const WRITE_LOOKBACK: TimeDelta = TimeDelta::seconds(35);
-const METER_STEP_LITRES: f64 = 10.0;
-const OUTLET_CUTOFF_C: f64 = 40.0;
 const THERMAL_CHANGE_C: f64 = 0.5;
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MeterSample {
-    pub time: DateTime<Utc>,
-    pub volume: Option<f64>,
-    pub t1: Option<f64>,
-    pub flow: Option<f64>,
-}
-
-impl MeterSample {
-    pub(super) fn decode(row: &tokio_postgres::Row) -> Result<Self, tokio_postgres::Error> {
-        Ok(Self {
-            time: row.try_get(0)?,
-            volume: row.try_get(1)?,
-            t1: row.try_get(2)?,
-            flow: row.try_get(3)?,
-        })
-    }
-
-    pub fn fresh_at(self, now: DateTime<Utc>) -> bool {
-        (TimeDelta::zero()..=LIVE_METER_GAP).contains(&(now - self.time))
-    }
-
-    pub fn range_fresh_at(self, now: DateTime<Utc>) -> bool {
-        (TimeDelta::zero()..=RANGE_METER_AGE).contains(&(now - self.time))
-    }
-
-    fn register(self) -> Option<f64> {
-        self.volume.filter(|v| v.is_finite() && *v >= 0.)
-    }
-
-    pub fn inputs(self) -> Option<(f64, f64, f64)> {
-        Some((
-            self.register()?,
-            self.t1.filter(|v| plausible_water_temp(*v))?,
-            self.flow.filter(|v| v.is_finite() && *v >= 0.)?,
-        ))
-    }
-
-    pub fn follows(self, previous: Self) -> bool {
-        let elapsed = self.time - previous.time;
-        (TimeDelta::zero()..=LIVE_METER_GAP).contains(&elapsed)
-            && match (self.inputs(), previous.inputs()) {
-                (Some((v, ..)), Some((prev, ..))) => {
-                    v >= prev && (elapsed > TimeDelta::zero() || v == prev)
-                }
-                _ => false,
-            }
-    }
-}
 
 pub(crate) async fn poll_window(
     pg: &(impl GenericClient + Sync),
@@ -95,37 +45,33 @@ pub(crate) async fn latest_meter(
     .transpose()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub(crate) struct LitresRange {
-    pub min: f64,
-    pub max: f64,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RestartRange {
     pub litres: LitresRange,
     volume: f64,
-    t1: f64,
-    storage: f64,
+    t1: WaterTemp,
+    storage: WaterTemp,
 }
 
 impl RestartRange {
-    pub fn still_supported_meter(self, sample: MeterSample) -> bool {
-        sample.inputs().is_some_and(|(volume, outlet, flow)| {
-            volume == self.volume && flow == 0. && stable_outlet(outlet, self.t1)
-        })
+    pub fn still_supported_meter(self, sample: ValidMeterSample) -> bool {
+        sample.volume() == self.volume
+            && sample.flow() == 0.
+            && stable_outlet(sample.t1().celsius(), self.t1.celsius())
     }
 
-    pub fn still_supported(self, volume: f64, t1: f64, storage: f64) -> bool {
-        volume == self.volume && stable_outlet(t1, self.t1) && stable_storage(storage, self.storage)
+    pub fn still_supported(self, volume: f64, t1: WaterTemp, storage: WaterTemp) -> bool {
+        volume == self.volume
+            && stable_outlet(t1.celsius(), self.t1.celsius())
+            && stable_storage(storage.celsius(), self.storage.celsius())
     }
 }
 
 struct Checkpoint {
     time: DateTime<Utc>,
     litres: f64,
-    t1: f64,
-    storage: f64,
+    t1: WaterTemp,
+    storage: WaterTemp,
 }
 
 fn stable_outlet(value: f64, baseline: f64) -> bool {
@@ -133,21 +79,7 @@ fn stable_outlet(value: f64, baseline: f64) -> bool {
 }
 
 fn stable_storage(value: f64, baseline: f64) -> bool {
-    plausible_water_temp(value) && (value - baseline).abs() <= THERMAL_CHANGE_C
-}
-
-fn non_dhw_status(value: Option<&str>) -> bool {
-    matches!(
-        value,
-        Some(
-            "Standby"
-                | "Heating_Compressor_active"
-                | "Heating_Compressor_blocked"
-                | "Heating_Compressor_shutdown"
-                | "Heating_Overrun"
-                | "Heating_Prerun"
-        )
-    )
+    WaterTemp::new(value).is_some() && (value - baseline).abs() <= THERMAL_CHANGE_C
 }
 
 fn covered<T>(
@@ -178,23 +110,25 @@ fn covered<T>(
 fn flat_meter_bracket(
     saved: &Checkpoint,
     history: &[MeterSample],
-    current: MeterSample,
+    current: ValidMeterSample,
     volume: f64,
 ) -> Option<DateTime<Utc>> {
     let before = saved.time - WRITE_LOOKBACK;
     let first = history.iter().rposition(|sample| sample.time <= before)?;
     let history = &history[first..];
     let start = history[0].time;
-    let covered = history.last()?.time == current.time
+    let covered = history.last()?.time == current.time()
         && before - start <= METER_HISTORY_GAP
         && history.windows(2).all(|p| {
             let elapsed = p[1].time - p[0].time;
             elapsed > TimeDelta::zero() && elapsed <= METER_HISTORY_GAP
         });
     let flat_and_stable = history.iter().all(|sample| {
-        sample
-            .inputs()
-            .is_some_and(|(v, t, flow)| flow == 0. && v == volume && stable_outlet(t, saved.t1))
+        sample.validated().is_some_and(|v| {
+            v.flow() == 0.
+                && v.volume() == volume
+                && stable_outlet(v.t1().celsius(), saved.t1.celsius())
+        })
     });
     (covered && flat_and_stable).then_some(start)
 }
@@ -203,7 +137,7 @@ pub(crate) async fn restart_range(
     pg: &(impl GenericClient + Sync),
     current: MeterSample,
     now: DateTime<Utc>,
-    storage: f64,
+    storage: WaterTemp,
     capacity: f64,
 ) -> Result<Option<RestartRange>, tokio_postgres::Error> {
     let Some(row) = pg
@@ -225,72 +159,47 @@ pub(crate) async fn restart_range(
     ) else {
         return Ok(None);
     };
+    let (Some(saved_t1), Some(saved_storage)) = (WaterTemp::new(t1), WaterTemp::new(lower)) else {
+        return Ok(None);
+    };
     let saved = Checkpoint {
         time: row.try_get(0)?,
         litres,
-        t1,
-        storage: lower,
+        t1: saved_t1,
+        storage: saved_storage,
     };
     if !litres.is_finite()
         || litres <= 0.0
-        || !stable_outlet(t1, t1)
-        || !stable_storage(lower, lower)
+        || !stable_outlet(saved.t1.celsius(), saved.t1.celsius())
         || !matches!(phase.as_str(), "standby" | "partial" | "full")
         || current.time <= saved.time
         || !current.fresh_at(now)
-        || !stable_storage(storage, saved.storage)
+        || !stable_storage(storage.celsius(), saved.storage.celsius())
     {
         return Ok(None);
     }
-    let Some((volume, live_t1, _)) = current.inputs() else {
+    let Some(live) = current.validated() else {
         return Ok(None);
     };
-    if !stable_outlet(live_t1, saved.t1) {
+    if !stable_outlet(live.t1().celsius(), saved.t1.celsius()) {
         return Ok(None);
     }
     let since = saved.time - WRITE_LOOKBACK - METER_HISTORY_GAP;
-    let meter = pg
-        .query(
-            "SELECT time, dhw_volume_v1::float8, dhw_t1::float8, dhw_flow::float8
-         FROM multical WHERE time BETWEEN $1 AND $2 ORDER BY time",
-            &[&since, &current.time],
-        )
-        .await?
-        .iter()
-        .map(MeterSample::decode)
-        .collect::<Result<Vec<_>, _>>()?;
+    let meter = query_meter_window(pg, since, live.time()).await?;
 
-    let Some(start) = flat_meter_bracket(&saved, &meter, current, volume) else {
+    let Some(start) = flat_meter_bracket(&saved, &meter, live, live.volume()) else {
         return Ok(None);
     };
     let thermal_since = start - THERMAL_HISTORY_GAP;
-    let statuses = pg
-        .query(
-            "SELECT time, value FROM ebusd_poll_text
-         WHERE field = 'Statuscode' AND time BETWEEN $1 AND $2 ORDER BY time",
-            &[&thermal_since, &now],
-        )
-        .await?
-        .iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get::<_, Option<String>>(1)?)))
-        .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
-    let storage_history = pg
-        .query(
-            "SELECT time, value::float8 FROM ebusd_poll
-         WHERE field = 'HwcStorageTemp' AND time BETWEEN $1 AND $2 ORDER BY time",
-            &[&thermal_since, &now],
-        )
-        .await?
-        .iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get::<_, Option<f64>>(1)?)))
-        .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
+    let statuses = query_status_history(pg, thermal_since, now).await?;
+    let storage_history = query_storage_history(pg, thermal_since, now).await?;
     let no_reported_reheat = covered(
         &statuses,
         start,
         saved.time,
         now,
         THERMAL_HISTORY_GAP,
-        |s| non_dhw_status(s.as_deref()),
+        |s| s.as_deref().is_some_and(is_non_dhw_normal),
     );
     let stable_lower_temperature = covered(
         &storage_history,
@@ -298,7 +207,7 @@ pub(crate) async fn restart_range(
         saved.time,
         now,
         THERMAL_HISTORY_GAP,
-        |s| s.is_some_and(|t| stable_storage(t, saved.storage)),
+        |s| s.is_some_and(|t| stable_storage(t, saved.storage.celsius())),
     );
     if !no_reported_reheat || !stable_lower_temperature {
         return Ok(None);
@@ -307,7 +216,7 @@ pub(crate) async fn restart_range(
     let min = (max - METER_STEP_LITRES).max(0.0);
     Ok((min < max).then_some(RestartRange {
         litres: LitresRange { min, max },
-        volume,
+        volume: live.volume(),
         t1: saved.t1,
         storage: saved.storage,
     }))
@@ -323,33 +232,30 @@ const GAP_ARCHIVE_TAIL: TimeDelta = TimeDelta::seconds(150);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GapAnchor {
-    sample: MeterSample,
+    sample: ValidMeterSample,
     litres: f64,
-    lower: f64,
+    lower: WaterTemp,
 }
 
 impl GapAnchor {
-    pub fn new(sample: MeterSample, litres: f64, lower: f64) -> Option<Self> {
-        let (_, outlet, _) = sample.inputs()?;
-        (litres.is_finite()
-            && litres > 0.
-            && outlet >= OUTLET_CUTOFF_C
-            && plausible_water_temp(lower))
-        .then_some(Self {
-            sample,
-            litres,
-            lower,
-        })
+    pub fn new(sample: ValidMeterSample, litres: f64, lower: WaterTemp) -> Option<Self> {
+        (litres.is_finite() && litres > 0. && sample.t1().celsius() >= OUTLET_CUTOFF_C).then_some(
+            Self {
+                sample,
+                litres,
+                lower,
+            },
+        )
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GapEstimate {
     anchor: GapAnchor,
-    sample: MeterSample,
+    sample: RegisteredMeterSample,
     heat_valid_until: DateTime<Utc>,
-    draw_outlet: Option<f64>,
-    last_lower: f64,
+    draw_outlet: Option<WaterTemp>,
+    last_lower: WaterTemp,
     thermal_limit: Option<ThermalLimit>,
 }
 
@@ -369,12 +275,8 @@ fn after_draw(litres: f64, from: f64, to: f64) -> LitresRange {
 
 impl GapEstimate {
     pub fn litres(self) -> LitresRange {
-        let volume = self.sample.volume.unwrap();
-        let mut range = after_draw(
-            self.anchor.litres,
-            self.anchor.sample.volume.unwrap(),
-            volume,
-        );
+        let volume = self.sample.volume();
+        let mut range = after_draw(self.anchor.litres, self.anchor.sample.volume(), volume);
         if let Some(limit) = self.thermal_limit {
             let upper = limit.litres.min((limit.register_budget - volume).max(0.));
             if upper < range.max {
@@ -386,7 +288,7 @@ impl GapEstimate {
     }
 
     pub fn sample_time(self) -> DateTime<Utc> {
-        self.sample.time
+        self.sample.time()
     }
 
     pub fn meter_fresh_at(self, now: DateTime<Utc>) -> bool {
@@ -411,71 +313,77 @@ impl GapEstimate {
         });
     }
 
-    fn observe_storage(&mut self, lower: f64, volume: f64, cfg: &crate::DhwConfig) -> Option<()> {
-        if !plausible_water_temp(lower) || lower > self.last_lower + 1. {
+    fn observe_storage(&mut self, lower: WaterTemp, volume: f64, cfg: &DhwConfig) -> Option<()> {
+        if lower.celsius() > self.last_lower.celsius() + 1. {
             return None;
         }
-        self.last_lower = self.last_lower.min(lower);
-        if self.anchor.lower - lower > cfg.hwc_crash_threshold {
+        if lower.celsius() < self.last_lower.celsius() {
+            self.last_lower = lower;
+        }
+        if self.anchor.lower.celsius() - lower.celsius() > cfg.hwc_crash_threshold {
             self.cap(volume, cfg.vol_above_hwc);
         }
         Some(())
     }
 
-    fn observe(&mut self, sample: MeterSample, cfg: &crate::DhwConfig) -> Option<()> {
-        let volume = sample.register()?;
-        let t1 = sample.t1.filter(|t| plausible_water_temp(*t));
-        if sample.time <= self.sample.time
-            || volume < self.sample.register()?
-            || t1.is_some_and(|t| t < OUTLET_CUTOFF_C)
+    fn observe(&mut self, sample: MeterSample, cfg: &DhwConfig) -> Option<()> {
+        let next = sample.registered()?;
+        if next.time() <= self.sample.time()
+            || next.volume() < self.sample.volume()
+            || next.t1().is_some_and(|t| t.celsius() < OUTLET_CUTOFF_C)
         {
             return None;
         }
-        if sample.time - self.sample.time > LIVE_METER_GAP {
+        if next.time() - self.sample.time() > LIVE_METER_GAP {
             self.draw_outlet = None;
         }
-        if let Some(t1) = t1.filter(|_| {
-            sample
-                .flow
-                .is_some_and(|flow| flow.is_finite() && flow > cfg.draw_flow_min)
-        }) {
-            let prev_t1 = self.sample.t1.filter(|t| plausible_water_temp(*t));
+        if let Some(t1) = next
+            .t1()
+            .filter(|_| next.flow().is_some_and(|flow| flow > cfg.draw_flow_min))
+        {
+            let prev_t1 = self.sample.t1();
             let start = *self.draw_outlet.get_or_insert(match prev_t1 {
-                Some(prev) if sample.time - self.sample.time <= LIVE_METER_GAP => prev.max(t1),
+                Some(prev) if next.time() - self.sample.time() <= LIVE_METER_GAP => {
+                    if prev.celsius() >= t1.celsius() {
+                        prev
+                    } else {
+                        t1
+                    }
+                }
                 _ => t1,
             });
-            if start - t1 > 1.5 {
-                self.cap(volume, 0.);
-            } else if start - t1 > 0.5 {
-                self.cap(volume, 20.);
+            let drop = start.celsius() - t1.celsius();
+            if drop > 1.5 {
+                self.cap(next.volume(), 0.);
+            } else if drop > 0.5 {
+                self.cap(next.volume(), 20.);
             }
         } else {
             self.draw_outlet = None;
         }
-        self.sample = sample;
+        self.sample = next;
         Some(())
     }
 
     pub fn advance(
         &mut self,
         sample: MeterSample,
-        lower: Option<f64>,
-        cfg: &crate::DhwConfig,
+        lower: Option<WaterTemp>,
+        cfg: &DhwConfig,
     ) -> bool {
-        if sample.time > self.sample.time {
+        if sample.time > self.sample.time() {
             if self.observe(sample, cfg).is_none() {
                 return false;
             }
-        } else if sample.time != self.sample.time
-            || self.sample.register() != sample.register()
-            || self.sample.t1 != sample.t1
-            || self.sample.flow != sample.flow
+        } else if sample.registered() != Some(self.sample)
+            || sample.t1.is_some() != self.sample.t1().is_some()
+            || sample.flow.is_some() != self.sample.flow().is_some()
         {
             return false;
         }
         match lower {
             Some(lower) => self
-                .observe_storage(lower, sample.volume.unwrap(), cfg)
+                .observe_storage(lower, self.sample.volume(), cfg)
                 .is_some(),
             None => true,
         }
@@ -496,23 +404,18 @@ fn supports_gap<T>(
 
 fn register_gap(
     anchor: GapAnchor,
-    current: MeterSample,
+    current: RegisteredMeterSample,
     now: DateTime<Utc>,
     meter: &[MeterSample],
     heat: (&History<String>, &History<f64>, &History<f64>),
-    cfg: &crate::DhwConfig,
+    cfg: &DhwConfig,
 ) -> Option<GapEstimate> {
     let (statuses, yields, lower) = heat;
-    let from = anchor.sample.time;
+    let from = anchor.sample.time();
     if !current.range_fresh_at(now)
-        || current.time <= from
+        || current.time() <= from
         || now - from > GAP_LOOKBACK
-        || !cfg.vol_above_hwc.is_finite()
-        || cfg.vol_above_hwc < 0.
-        || !cfg.hwc_crash_threshold.is_finite()
-        || cfg.hwc_crash_threshold < 0.
-        || !cfg.draw_flow_min.is_finite()
-        || cfg.draw_flow_min < 0.
+        || !cfg.has_valid_draw_params()
     {
         return None;
     }
@@ -520,29 +423,25 @@ fn register_gap(
     if !baseline_yield.is_finite()
         || baseline_yield < 0.
         || !supports_gap(statuses, from, now, GAP_STATUS_CADENCE, |value| {
-            non_dhw_status(value.as_deref())
-                || matches!(
-                    value.as_deref(),
-                    Some("Deicing_active" | "Frost_protection")
-                )
+            value.as_deref().is_some_and(is_non_dhw_status)
         })
         || !supports_gap(yields, from, now, GAP_YIELD_CADENCE, |v| {
             *v == Some(baseline_yield)
         })
         || now - yields.last()?.0 > GAP_YIELD_TAIL
         || !supports_gap(lower, from, now, GAP_STORAGE_CADENCE, |v| {
-            v.is_some_and(plausible_water_temp)
+            v.and_then(WaterTemp::new).is_some()
         })
     {
         return None;
     }
     let (&recorded_anchor, meter) = meter.split_first()?;
-    if recorded_anchor.time != from || recorded_anchor.inputs() != anchor.sample.inputs() {
+    if recorded_anchor.validated() != Some(anchor.sample) {
         return None;
     }
     let mut estimate = GapEstimate {
         anchor,
-        sample: anchor.sample,
+        sample: anchor.sample.as_sample().registered()?,
         heat_valid_until: now + GAP_EVIDENCE_AGE,
         draw_outlet: None,
         last_lower: anchor.lower,
@@ -552,14 +451,14 @@ fn register_gap(
     for &sample in meter {
         estimate.observe(sample, cfg)?;
         while let Some((_, value)) = lower.next_if(|(time, _)| *time <= sample.time) {
-            estimate.observe_storage((*value)?, sample.volume?, cfg)?;
+            estimate.observe_storage(WaterTemp::new((*value)?)?, estimate.sample.volume(), cfg)?;
         }
     }
-    if estimate.sample.time != current.time || estimate.sample.inputs() != current.inputs() {
+    if estimate.sample != current {
         return None;
     }
     for (_, value) in lower {
-        estimate.observe_storage((*value)?, current.volume?, cfg)?;
+        estimate.observe_storage(WaterTemp::new((*value)?)?, current.volume(), cfg)?;
     }
     Some(estimate)
 }
@@ -570,30 +469,24 @@ pub(crate) async fn recover_register_gap(
     current: MeterSample,
     now: DateTime<Utc>,
     live_status: ChargeStatus,
-    live_lower: Option<StorageTemp>,
-    cfg: &crate::DhwConfig,
+    live_lower: Option<WaterTemp>,
+    cfg: &DhwConfig,
 ) -> Result<Option<GapEstimate>, tokio_postgres::Error> {
+    let Some(live_current) = current.registered() else {
+        return Ok(None);
+    };
     if live_status == ChargeStatus::Active
-        || !current.range_fresh_at(now)
-        || current.time <= anchor.sample.time
-        || now - anchor.sample.time > GAP_LOOKBACK
+        || !live_current.range_fresh_at(now)
+        || live_current.time() <= anchor.sample.time()
+        || now - anchor.sample.time() > GAP_LOOKBACK
     {
         return Ok(None);
     }
-    let from = anchor.sample.time;
-    let meter_args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&from, &current.time];
+    let from = anchor.sample.time();
     let heat_args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&from, &now];
     let (meter, statuses, values) = tokio::try_join!(
-        pg.query(
-            "SELECT time, dhw_volume_v1::float8, dhw_t1::float8, dhw_flow::float8
-             FROM multical WHERE time BETWEEN $1 AND $2 ORDER BY time",
-            meter_args,
-        ),
-        pg.query(
-            "SELECT time, value FROM ebusd_poll_text WHERE field='Statuscode'
-             AND time BETWEEN $1::timestamptz - interval '15 minutes' AND $2 ORDER BY time",
-            heat_args,
-        ),
+        query_meter_window(pg, from, live_current.time()),
+        query_status_history(pg, from - GAP_STATUS_CADENCE, now),
         pg.query(
             "SELECT time, field, value::float8 FROM ebusd_poll
              WHERE (field='HwcStorageTemp' AND time >= $1::timestamptz - interval '150 seconds'
@@ -602,27 +495,19 @@ pub(crate) async fn recover_register_gap(
             heat_args,
         ),
     )?;
-    let meter = meter
-        .iter()
-        .map(MeterSample::decode)
-        .collect::<Result<Vec<_>, _>>()?;
-    let statuses = statuses
-        .iter()
-        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
-        .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
     let (mut yields, mut lower) = (Vec::new(), Vec::new());
     for row in values {
         let field = row.try_get::<_, &str>(1)?;
         let datum: (DateTime<Utc>, Option<f64>) = (row.try_get(0)?, row.try_get(2)?);
         if field == "YieldHwc" {
             yields.push(datum);
-        } else if datum.1.is_some_and(plausible_water_temp) {
+        } else if datum.1.and_then(WaterTemp::new).is_some() {
             lower.push(datum);
         }
     }
     Ok(register_gap(
         anchor,
-        current,
+        live_current,
         now,
         &meter,
         (&statuses, &yields, &lower),
@@ -636,8 +521,8 @@ pub(crate) async fn recover_register_gap(
                 .heat_valid_until
                 .min(statuses.last()?.0 + GAP_ARCHIVE_TAIL);
         }
-        if let Some(StorageTemp(temp)) = live_lower {
-            estimate.observe_storage(temp, current.volume?, cfg)?;
+        if let Some(temp) = live_lower {
+            estimate.observe_storage(temp, live_current.volume(), cfg)?;
         } else {
             estimate.heat_valid_until = estimate
                 .heat_valid_until
@@ -660,14 +545,18 @@ mod tests {
         }
     }
 
+    fn wt(c: f64) -> WaterTemp {
+        WaterTemp::new(c).unwrap()
+    }
+
     #[test]
     fn gap_bounds_overnight_and_shower_from_the_single_register_delta() {
         let from = DateTime::from_timestamp(1_795_998_460, 0).unwrap();
         let end = from + TimeDelta::hours(7) + TimeDelta::minutes(30);
         let baseline = sample(from, 140140., 47.65, 0.);
         let current = sample(end, 140200., 45.65, 0.);
-        let anchor = GapAnchor::new(baseline, 219.6, 45.5).unwrap();
-        let cfg = crate::HubConfig::default().dhw;
+        let anchor = GapAnchor::new(baseline.validated().unwrap(), 219.6, wt(45.5)).unwrap();
+        let cfg = crate::config::HubConfig::default().dhw;
         let statuses = (0..=90)
             .map(|i| {
                 (
@@ -699,7 +588,7 @@ mod tests {
         let check = |lower: &History<f64>| {
             register_gap(
                 anchor,
-                current,
+                current.registered().unwrap(),
                 end,
                 &meter,
                 (&statuses, &yields, lower),
@@ -717,7 +606,7 @@ mod tests {
         );
         assert!(estimate.fresh_at(end));
         let latest = sample(end + TimeDelta::seconds(30), 140210., 45.65, 360.);
-        assert!(estimate.advance(latest, Some(45.5), &cfg));
+        assert!(estimate.advance(latest, Some(wt(45.5)), &cfg));
         assert_eq!(
             estimate.litres(),
             LitresRange {
@@ -741,8 +630,8 @@ mod tests {
         let end = from + TimeDelta::minutes(2);
         let baseline = sample(from, 100., 46., 0.);
         let current = sample(end, 110., 45., 0.);
-        let anchor = GapAnchor::new(baseline, 200., 46.).unwrap();
-        let cfg = crate::HubConfig::default().dhw;
+        let anchor = GapAnchor::new(baseline.validated().unwrap(), 200., wt(46.)).unwrap();
+        let cfg = crate::config::HubConfig::default().dhw;
         let idle = Some("Heating_Compressor_active".to_owned());
         let statuses = [(from, idle.clone()), (end, idle)];
         let yields = [(from, Some(50.)), (end, Some(50.))];
@@ -750,7 +639,14 @@ mod tests {
         let meter = [baseline, current];
         let try_gap =
             |m: &[MeterSample], s: &History<String>, y: &History<f64>, l: &History<f64>| {
-                register_gap(anchor, current, end, m, (s, y, l), &cfg)
+                register_gap(
+                    anchor,
+                    current.registered().unwrap(),
+                    end,
+                    m,
+                    (s, y, l),
+                    &cfg,
+                )
             };
         assert!(try_gap(&meter, &statuses, &yields, &lower).is_some());
         let mut partial = sample(from + TimeDelta::seconds(30), 100., 45., 0.);
