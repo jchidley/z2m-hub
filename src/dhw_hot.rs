@@ -351,6 +351,22 @@ pub(super) async fn recover(
 }
 
 #[cfg(test)]
+pub(crate) fn replay_idle_draws(rows: &[MeterSample], cfg: &DhwConfig) -> Balance {
+    let lower: Vec<_> = rows.iter().map(|m| (m.time, Some(46.))).collect();
+    replay(
+        (rows[0].time, WaterTemp::new(46.).unwrap()),
+        &lower,
+        rows,
+        &[],
+        *rows.last().unwrap(),
+        cfg,
+        cfg.full_litres,
+    )
+    .unwrap()
+    .1
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

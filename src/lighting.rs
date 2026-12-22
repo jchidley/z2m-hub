@@ -251,3 +251,139 @@ impl Relay {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    mod prop {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn manual_off_never_strands_sibling_and_timers_turn_off_within_delay(
+                delay_secs in 2u64..300,
+                manual_light in 0usize..2,
+                sensor in 0usize..2,
+            ) {
+                let mut state = AutomationState::default();
+                let start = Instant::now();
+                let mut emitted = Vec::new();
+                for (i, _) in MOTION_LIGHTS.iter().enumerate() {
+                    state.relay_report(i, Power::Off, start, &mut |l, p| {
+                        emitted.push((l.to_string(), p));
+                        true
+                    });
+                }
+                state.motion_report(
+                    MOTION_SENSORS[sensor],
+                    &serde_json::json!({"occupancy": true, "illuminance": 10.0}),
+                    start,
+                    &mut |l, p| {
+                        emitted.push((l.to_string(), p));
+                        true
+                    },
+                );
+                prop_assert_eq!(emitted.len(), 2);
+                for (i, _) in MOTION_LIGHTS.iter().enumerate() {
+                    state.relay_report(i, Power::On, start, &mut |_, _| true);
+                }
+
+                let manual_at = start + Duration::from_secs(delay_secs);
+                let mut manual_cmds = Vec::new();
+                let accepted = state.relay_report(manual_light, Power::Off, manual_at, &mut |l, p| {
+                    manual_cmds.push((l.to_string(), p));
+                    true
+                });
+                prop_assert!(accepted);
+                prop_assert!(manual_cmds.is_empty());
+
+                let expire_at = start + OFF_DELAY;
+                let mut expire_cmds = Vec::new();
+                state.tick(expire_at, &mut |l, p| {
+                    expire_cmds.push((l.to_string(), p));
+                    true
+                });
+                let sibling = MOTION_LIGHTS[1 - manual_light];
+                prop_assert_eq!(expire_cmds, vec![(sibling.to_string(), Power::Off)]);
+                prop_assert!(state.relays.iter().all(|r| r.managed != Some(Power::On)));
+            }
+
+            #[test]
+            fn reconnects_and_delayed_feedback_preserve_independent_deadlines(
+                events in proptest::collection::vec((0u64..=180, 0u8..5, 0usize..2), 1..40),
+            ) {
+                let mut state = AutomationState::default();
+                let mut now = Instant::now();
+                let mut motion = None;
+                let mut overrides = [None; 2];
+                let mut pending = [None; 2];
+                for (seconds, event, index) in events {
+                    now += Duration::from_secs(seconds);
+                    let mut sent = Vec::new();
+                    let mut emit = |name: &str, power| {
+                        sent.push((MOTION_LIGHTS.iter().position(|n| *n == name).unwrap(), power));
+                        true
+                    };
+                    match event {
+                        0 => {
+                            motion = Some(now + OFF_DELAY);
+                            state.motion_report(MOTION_SENSORS[index], &serde_json::json!({"occupancy": true, "illuminance": 1}), now, &mut emit);
+                        }
+                        1 | 2 => {
+                            let power = if event == 1 {Power::On} else {Power::Off};
+                            overrides[index] = Some((now + OFF_DELAY, power));
+                            state.dashboard(MOTION_LIGHTS[index], power, now, &mut emit);
+                        }
+                        3 => state.begin_connection(),
+                        _ => if let Some(ack) = pending[index].take() {
+                            state.relay_report(index, ack, now, &mut emit);
+                        }
+                    }
+                    state.tick(now, &mut emit);
+                    for (i, power) in sent {
+                        pending[i] = Some(power);
+                    }
+                    for (i, manual) in overrides.iter().enumerate() {
+                        let target = manual.filter(|(until,_)| *until > now).map(|(_,p)| p)
+                            .or_else(|| motion.filter(|until| *until > now).map(|_| Power::On));
+                        prop_assert_eq!(state.relays[i].managed, target);
+                    }
+                }
+                state.tick(now + OFF_DELAY, &mut |_,_| true);
+                prop_assert!(state.relays.iter().all(|relay| relay.managed.is_none()));
+            }
+
+            #[test]
+            fn bright_or_missing_lux_from_idle_never_turns_on_lights(
+                reports in proptest::collection::vec(
+                    (
+                        0usize..2,
+                        prop_oneof![
+                            Just(None),
+                            (-100.0..-0.01_f64).prop_map(Some),
+                            (35.01..=1000.0_f64).prop_map(Some),
+                        ],
+                    ),
+                    1..=10,
+                ),
+            ) {
+                let mut state = AutomationState::default();
+                let now = Instant::now();
+                let mut emitted = Vec::new();
+                for (sensor, lux) in reports {
+                    let payload = match lux {
+                        Some(v) => serde_json::json!({"occupancy": true, "illuminance": v}),
+                        None => serde_json::json!({"occupancy": true}),
+                    };
+                    state.motion_report(MOTION_SENSORS[sensor], &payload, now, &mut |l, p| {
+                        emitted.push((l.to_string(), p));
+                        true
+                    });
+                }
+                prop_assert!(emitted.is_empty(), "unexpected commands: {emitted:?}");
+            }
+        }
+    }
+}

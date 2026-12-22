@@ -627,6 +627,43 @@ mod prop {
         }
 
         #[test]
+        fn poll_partition_matches_replay_and_checkpoint(
+            steps in proptest::collection::vec((1i64..=10, 0u8..=2, 0u16..=1500, 390u16..=470, any::<bool>()), 1..32)
+        ) {
+            let cfg = test_cfg();
+            let mut now = Utc::now();
+            let mut volume = 1000.;
+            let mut rows = vec![sample(now, volume, 46.)];
+            let mut live = test_state();
+            live.set_point(rows[0], cfg.full_litres);
+            let mut start = 0;
+            let count = steps.len();
+            for (i, (dt, pulses, flow, outlet, poll)) in steps.into_iter().enumerate() {
+                now += TimeDelta::seconds(dt);
+                volume += f64::from(pulses) * 10.;
+                let mut m = sample(now, volume, f64::from(outlet) / 10.);
+                m.flow = Some(f64::from(flow));
+                rows.push(m);
+                if poll || i+1 == count || i+1-start == 5 {
+                    // The previous endpoint is repeated in the next poll window.
+                    advance_intermediate_rows(&mut live, &cfg, &rows[start..]);
+                    apply_dhw_sample(&mut live, &cfg, Some(m), now, ChargeStatus::Idle, Some(wt(46.)));
+                    let replay = dhw_hot::replay_idle_draws(&rows, &cfg);
+                    let view = live.view(now);
+                    prop_assert_eq!(view.litres, Some(replay.litres()));
+                    prop_assert_eq!(view.current_t1, Some(replay.sample().t1()));
+                    prop_assert_eq!(view.multical_timestamp, Some(now.to_rfc3339()));
+                    let DhwCheckpoint::Known(row) = live.checkpoint() else {
+                        return Err(TestCaseError::fail("continuous draw lost its checkpoint"));
+                    };
+                    prop_assert_eq!(row.remaining_litres, replay.litres());
+                    prop_assert_eq!(row.t1, replay.sample().t1().celsius());
+                    start = i+1;
+                }
+            }
+        }
+
+        #[test]
         fn standby_decay_t1_never_increases(
             cfg in arb_cfg(),
             t1_end in 40.0..55.0_f64,

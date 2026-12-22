@@ -101,6 +101,7 @@ mod tests {
             .filter_map(|line| line.strip_suffix(": test"))
             .collect();
 
+        let mut mapped = std::collections::HashSet::new();
         let mut heading = "";
         let mut depth = 0;
         let mut linked = false;
@@ -118,11 +119,17 @@ mod tests {
             if let Some(names) = line.strip_prefix("Tests: ") {
                 for name in names.split(", ") {
                     let name = name.trim_matches('`');
+                    mapped.insert(name);
                     assert!(registered.contains(name), "{heading}: unknown test {name}");
                 }
                 linked = true;
             }
         }
         assert!(linked, "{heading} has no test mapping");
+        let unmapped: Vec<_> = registered.difference(&mapped).collect();
+        assert!(
+            unmapped.is_empty(),
+            "tests missing from tests/specs.md: {unmapped:?}"
+        );
     }
 }

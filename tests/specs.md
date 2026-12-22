@@ -2,7 +2,11 @@
 
 Run `cargo test --locked` from the repository root. Keep regular tests off household services: use ephemeral loopback servers and reserve a non-listening port for connection refusal. Run `node tests/dhw-dashboard.mjs` separately for the embedded JavaScript with mocked responses.
 
-Each leaf heading maps to registered Rust tests on its `Tests:` line. Use `cargo test --locked -- --list` to find names. The [mapping check](../src/main.rs) includes ignored tests and verifies names, not assertion coverage.
+## Test index
+
+Each leaf heading maps to registered Rust tests on its `Tests:` line. Use `cargo test --locked -- --list` to find names. The [mapping check](../src/main.rs) includes ignored tests and checks names in both directions, not assertion coverage.
+
+Tests: `tests::every_leaf_test_spec_names_a_registered_test`
 
 ## DHW no crossover
 
@@ -24,7 +28,7 @@ Tests: `dhw::tests::prop::no_crossover_monotonic_in_gap`
 
 The source-timestamped loop tests cover a hot crossover during a real DHW cycle, draws before completion, missing heat evidence, partial completion with a coincident meter step, and rejection of a cold relative crossover.
 
-Tests: `dhw::tests::partial_end_with_meter_step_and_cool_crossover_cannot_invent_a_refill`
+Tests: `dhw::tests::partial_end_with_meter_step_and_cool_crossover_cannot_invent_a_refill`, `dhw::tests::draw_in_a_known_partial_charge_survives_until_idle_completion`
 
 ## DHW draw tracking
 
@@ -32,7 +36,19 @@ Test the litre balance before the first pulse, the pulse that catches up, and th
 
 Cover nonuniform intervals, positive flow below the thermal threshold, duplicate and conflicting timestamps, missed flow, reset/invalid input, exact 25 s continuity, pre-draw temperature caps, 40°C sustained cutoff, and subtraction after a cap. The model must not increase litres or claim unobserved water use across a gap.
 
-Tests: `dhw_draw::tests::six_litre_draw_and_delayed_pulse_are_one_draw`
+### Meter reconciliation
+
+Tests: `dhw_draw::tests::six_litre_draw_and_delayed_pulse_are_one_draw`, `dhw::tests::prop::measured_draw_cannot_raise_a_balance`, `dhw_draw::tests::flow_cannot_run_ahead_by_more_than_one_step`, `dhw_draw::tests::low_flow_and_external_cap_do_not_wait_for_register`, `dhw_draw::tests::missed_flow_is_bounded_by_one_register_step_from_anchor`, `dhw_draw::tests::prop::balance_is_monotone_non_increasing_and_non_negative_across_valid_sequences`, `dhw_draw::tests::prop::balance_net_draw_stays_within_one_step_of_register_advance_without_thermal_caps`
+
+### Temperature caps and invalid samples
+
+Tests: `dhw_draw::tests::first_draw_uses_pre_draw_lower_at_flat_register_then_debits_from_cap`, `dhw_draw::tests::outlet_caps_use_pre_draw_hot_outlet_and_strict_drop_thresholds`, `dhw_draw::tests::rejects_bad_rows_without_consuming_time_volume_or_thermal_reference`, `dhw_draw::tests::sustained_outlet_cutoff_is_absolute_and_strict`, `dhw_draw::tests::zero_is_not_missing_and_invalid_anchors_are_rejected`
+
+### Live and archived balance agree
+
+Partition the same ordered draws into overlapping poll windows with steady lower temperature. Compare the live phone view and checkpoint against independent replay of the entire prefix at each poll.
+
+Tests: `dhw::tests::prop::poll_partition_matches_replay_and_checkpoint`
 
 ## Dashboard draw history
 
@@ -62,7 +78,7 @@ Tests: `dhw::tests::standby_decay_under_2h_preserves_full_state`
 
 ### Neither standby rule overwrites active charging states
 
-Tests: `dhw::tests::standby_decay_does_not_override_charging_state_after_two_hours`
+Tests: `dhw::tests::standby_decay_does_not_override_charging_state_after_two_hours`, `dhw::tests::standby_decay_below_reduced_t1_does_not_override_active_charging_state`
 
 ### Effective top temperature never rises during standby
 
@@ -78,19 +94,19 @@ Inject reports, inspect outbound commands and dashboard state, and advance Tokio
 
 Either sensor can start the pair at the inclusive 35 lx threshold. A recorded miss at 34 lx now starts both lights. No usable reading, a bright reading, or non-boolean occupancy must not start it. Lux-only reports can supply the measurement for a subsequent motion report from that sensor. If a relay is already ON at startup, a fresh dark reading can still establish darkness; a reading above the cut-off cannot.
 
-Tests: `z2m::tests::either_dark_sensor_turns_on_both_lights_including_at_threshold`, `z2m::tests::idle_motion_needs_boolean_occupancy_and_a_dark_reading_from_that_sensor`, `z2m::tests::previously_skipped_34_lux_motion_starts_both_lights`, `z2m::tests::fresh_dark_motion_can_start_the_pair_with_one_lamp_already_on_at_boot`
+Tests: `z2m::tests::either_dark_sensor_turns_on_both_lights_including_at_threshold`, `z2m::tests::idle_motion_needs_boolean_occupancy_and_a_dark_reading_from_that_sensor`, `z2m::tests::previously_skipped_34_lux_motion_starts_both_lights`, `z2m::tests::fresh_dark_motion_can_start_the_pair_with_one_lamp_already_on_at_boot`, `lighting::tests::prop::bright_or_missing_lux_from_idle_never_turns_on_lights`
 
 ### Motion keeps both lights on without flicker
 
 An occupied report from the other sensor extends the shared deadline even when the lit area reads bright. The hub must not send another ON to a confirmed lamp or an early OFF at the old deadline. The timer turns the pair off once, and OFF acknowledgements do not start manual overrides.
 
-Tests: `z2m::tests::motion_from_the_other_sensor_extends_the_shared_timeout_without_flicker`, `z2m::tests::actual_timer_loop_sends_both_offs_once_at_the_exact_deadline`
+Tests: `z2m::tests::motion_from_the_other_sensor_extends_the_shared_timeout_without_flicker`, `z2m::tests::actual_timer_loop_sends_both_offs_once_at_the_exact_deadline`, `lighting::tests::prop::reconnects_and_delayed_feedback_preserve_independent_deadlines`
 
 ### Manual off preserves the other light and its timer
 
 An unexpected wall OFF preserves the sibling's auto-off and starts a five-minute OFF override only on the switched light. Duplicate OFF reports do not extend it. At expiry the switched lamp only rejoins if the shared motion window is still active.
 
-Tests: `z2m::tests::wall_off_does_not_strand_the_other_light_or_restart_without_motion`, `z2m::tests::a_manual_off_rejoins_only_if_the_shared_motion_window_is_still_active`
+Tests: `z2m::tests::wall_off_does_not_strand_the_other_light_or_restart_without_motion`, `z2m::tests::a_manual_off_rejoins_only_if_the_shared_motion_window_is_still_active`, `lighting::tests::prop::manual_off_never_strands_sibling_and_timers_turn_off_within_delay`
 
 ### Manual on has its own timeout
 
@@ -156,7 +172,7 @@ Tests: `http::tests::hot_water_endpoint_returns_the_current_dhw_snapshot`
 
 Return null litres and top temperature with `multical_stale = true`. Preserve live `hwc_storage` and the last meter timestamp.
 
-Tests: `http::tests::hot_water_endpoint_marks_multical_values_unknown_when_telemetry_is_stale`
+Tests: `http::tests::hot_water_endpoint_marks_multical_values_unknown_when_telemetry_is_stale`, `http::tests::fresh_phone_after_restart_sees_dated_checkpoint_not_live_litres`, `http::tests::unknown_shows_dated_phone_history_but_never_as_live_litres`
 
 ### Combined DHW status
 
@@ -278,13 +294,13 @@ Recover the first corroborated hot reference from dated history, not the last ho
 
 Count all observed draws from that point, including flow before a register step. Standby cooling and brief missing lower readings need not erase a working water meter. Reject insufficient anchor evidence, meter discontinuities and long unobserved heat intervals; respect thermal caps.
 
-Tests: `dhw_hot::tests::replay_debits_before_confirmation_and_during_lower_gap_without_a_new_reference`
+Tests: `dhw_hot::tests::replay_debits_before_confirmation_and_during_lower_gap_without_a_new_reference`, `dhw_hot::tests::a_hot_crossing_during_the_latest_episode_is_recovered_only_after_it_ends`, `dhw_hot::tests::checkpoint_quantization_is_not_a_cap_but_an_independent_discrepancy_can_be`, `dhw_hot::tests::dated_temperature_caps_survive_a_rebound_and_debit_subsequent_draws`, `dhw_hot::tests::meter_must_continuously_bracket_the_anchor_and_match_the_endpoint`, `dhw_hot::tests::no_minted_reference_from_delayed_heat_spikes_undated_gaps_or_an_old_hot_plateau`, `dhw_hot::tests::status_allows_brief_holes_but_rejects_long_gaps_and_unfinished_charges`
 
 ### Meter and temperature discontinuities invalidate the estimate
 
 Missing, aged or invalid meter samples, backward/reset registers, and a source-time gap invalidate the old point. A missing heat read breaks charge continuity immediately; a prolonged heat outage also invalidates the balance.
 
-Tests: `dhw::tests::invalid_or_discontinuous_inputs_never_resume_the_old_point`
+Tests: `dhw::tests::invalid_or_discontinuous_inputs_never_resume_the_old_point`, `dhw::tests::missing_heat_never_refills_or_carries_a_point_across_a_long_gap`
 
 ### An invalidation survives a failed write
 
@@ -293,6 +309,10 @@ A failed revocation remains pending even without telemetry. Once saved, do not w
 Tests: `dhw::tests::failed_invalidation_is_retried_even_without_telemetry`
 
 ## Heating proxy
+
+### Comfort feedback forwards only the dated observation
+
+Tests: `http::tests::comfort_feedback_only_forwards_the_timestamped_observation`
 
 ### Relay successful upstream JSON unchanged
 
@@ -304,7 +324,7 @@ Tests: `http::tests::heating_proxy_mode_errors_include_ok_false`
 
 ### Status errors return `{"error":…}` without `ok`
 
-Tests: `http::tests::heating_proxy_status_errors_omit_ok_false`
+Tests: `http::tests::heating_proxy_status_errors_omit_ok_false`, `http::tests::heating_status_transport_failures_omit_ok_false`
 
 ### Status uses upstream `GET /status` and returns the JSON unchanged
 
@@ -478,7 +498,7 @@ November 28 yields a 147–157 L range. June 19 yields unknown until a newly tra
 
 The November fixture tests missing history, measured advance, reset, reheat, cooling and NULL invalidation separately. An intervening cold sample also clears the live restart range even if the outlet warms again by the final row. The June fixture verifies the 100 L advance does not become a point and the new charge writes 220 L.
 
-Tests: `dhw::pg_tests::pg_november_restart_supports_a_range_but_never_a_point`, `dhw::pg_tests::pg_june_restart_stays_unknown_until_a_new_verified_full_charge`
+Tests: `dhw::pg_tests::pg_november_restart_supports_a_range_but_never_a_point`, `dhw::pg_tests::pg_june_restart_stays_unknown_until_a_new_verified_full_charge`, `dhw_hot::tests::pg_november_29_wash_up_replays_from_the_first_hot_read`
 
 ### Tank display skips invalid samples and keeps each probe’s time
 

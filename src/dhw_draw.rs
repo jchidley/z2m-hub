@@ -289,4 +289,68 @@ mod tests {
         assert!(b.advance(row(35_000, 20., 360., 44.), None, &cfg));
         assert_eq!(b.litres(), 20.);
     }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn balance_is_monotone_non_increasing_and_non_negative_across_valid_sequences(
+                prior in 0.0..=250.0_f64,
+                steps in proptest::collection::vec(
+                    (
+                        1i64..=25_000,
+                        0.0..=20.0_f64,
+                        0.0..=1500.0_f64,
+                        35.0..=55.0_f64,
+                        proptest::option::of(40.0..=55.0_f64),
+                    ),
+                    1..=20,
+                ),
+            ) {
+                let cfg = cfg();
+                let mut time_ms = 0i64;
+                let mut volume = 1000.0;
+                let mut b = Balance::new(row(time_ms, volume, 0.0, 46.0).validated().unwrap(), prior).unwrap();
+                let mut prev = b.litres();
+                for (dt_ms, delta_vol, flow, t1, lower) in steps {
+                    time_ms += dt_ms;
+                    volume += delta_vol;
+                    prop_assert!(b.advance(row(time_ms, volume, flow, t1), lower.and_then(WaterTemp::new), &cfg));
+                    let next = b.litres();
+                    prop_assert!(next.is_finite());
+                    prop_assert!(next >= 0.0);
+                    prop_assert!(next <= prev + 1e-12, "litres rose from {prev} to {next}");
+                    prev = next;
+                }
+            }
+
+            #[test]
+            fn balance_net_draw_stays_within_one_step_of_register_advance_without_thermal_caps(
+                steps in proptest::collection::vec(
+                    (1i64..=25, 0.0..=20.0_f64, 0.0..=1500.0_f64),
+                    1..=20,
+                ),
+            ) {
+                let cfg = cfg();
+                let prior = 1000.0;
+                let start_volume = 2000.0;
+                let mut time_ms = 0i64;
+                let mut volume = start_volume;
+                let mut b = Balance::new(row(time_ms, volume, 0.0, 46.0).validated().unwrap(), prior).unwrap();
+                for (dt_s, delta_vol, flow) in steps {
+                    time_ms += dt_s * 1000;
+                    volume += delta_vol;
+                    prop_assert!(b.advance(row(time_ms, volume, flow, 46.0), None, &cfg));
+                    let net_draw = prior - b.litres();
+                    let reg_advance = volume - start_volume;
+                    prop_assert!(
+                        (net_draw - reg_advance).abs() <= METER_STEP_LITRES + 1e-9,
+                        "net_draw={net_draw}, reg_advance={reg_advance}"
+                    );
+                }
+            }
+        }
+    }
 }
