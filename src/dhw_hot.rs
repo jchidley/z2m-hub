@@ -24,7 +24,7 @@ type Status = (DateTime<Utc>, Option<String>);
 pub(super) struct Reference {
     pub at: DateTime<Utc>,
     pub volume: f64,
-    pub t1: f64,
+    pub t1: WaterTemp,
     pub lower: f64,
 }
 
@@ -222,7 +222,7 @@ fn replay(
     let reference = Reference {
         at,
         volume: start.volume(),
-        t1: start.t1().celsius(),
+        t1: start.t1(),
         lower: lower_c.celsius(),
     };
     let mut balance = Balance::new(start, capacity)?;
@@ -646,7 +646,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.at.to_rfc3339(), "2026-11-29T13:44:29+00:00");
         close(r.volume, 140050.0030517578);
-        close(r.t1, 46.32);
+        close(r.t1.celsius(), 46.32);
         close(r.lower, 45.);
         close(balance.litres(), CAPACITY - 17.80277777777778);
 

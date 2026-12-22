@@ -66,7 +66,9 @@ Tests: `dhw::tests::standby_decay_does_not_override_charging_state_after_two_hou
 
 ### Effective top temperature never rises during standby
 
-Tests: `dhw::tests::prop::standby_decay_t1_never_increases`
+Apply the elapsed age of a recovered reference once. Vary the wall clock independently of monotonic elapsed time across successive idle ticks.
+
+Tests: `dhw::tests::prop::standby_decay_t1_never_increases`, `dhw::tests::recovered_charge_includes_archive_age_before_monotonic_decay`
 
 ## Motion lighting automation
 

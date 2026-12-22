@@ -4,6 +4,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::config::{DhwConfig, HubConfig};
@@ -76,6 +77,13 @@ pub(crate) enum DisplayEstimate {
     Range(LitresRange),
 }
 
+#[derive(Clone, Copy)]
+struct ChargeEnd {
+    outlet: WaterTemp,
+    observed: Instant,
+    age_at_observation: Duration,
+}
+
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct DhwState {
     pub full_litres: f64,
@@ -91,9 +99,7 @@ pub(crate) struct DhwState {
     pub last_verified_full_at: Option<DateTime<Utc>>,
     pub multical_timestamp: Option<String>,
 
-    pub t1_at_charge_end: f64,
-    pub hwc_at_charge_end: f64,
-    pub charge_end_at: Option<DateTime<Utc>>,
+    charge_end: Option<ChargeEnd>,
     pub effective_t1: f64,
 
     pub current_t1: Option<WaterTemp>,
@@ -119,9 +125,7 @@ impl DhwState {
             last_dhw_heating_at: None,
             last_verified_full_at: None,
             multical_timestamp: None,
-            t1_at_charge_end: 0.0,
-            hwc_at_charge_end: 0.0,
-            charge_end_at: None,
+            charge_end: None,
             effective_t1: 0.0,
             current_t1: None,
             current_hwc: None,
@@ -214,8 +218,13 @@ pub(crate) fn visible_dhw_range(
     }
 }
 
-fn apply_standby_decay_for_elapsed_hours(s: &mut DhwState, cfg: &DhwConfig, hours: f64) {
-    s.effective_t1 = s.t1_at_charge_end - cfg.t1_decay_rate * hours;
+fn apply_standby_decay(s: &mut DhwState, cfg: &DhwConfig, now: Instant) {
+    let Some(end) = s.charge_end else {
+        return;
+    };
+    let elapsed = end.age_at_observation + now.duration_since(end.observed);
+    let hours = elapsed.as_secs_f64() / 3600.;
+    s.effective_t1 = end.outlet.celsius() - cfg.t1_decay_rate * hours;
 
     let charging_active = matches!(
         s.charge_state,
@@ -228,13 +237,6 @@ fn apply_standby_decay_for_elapsed_hours(s: &mut DhwState, cfg: &DhwConfig, hour
 
     if !charging_active && hours >= 2.0 {
         s.charge_state = DhwChargeState::Standby;
-    }
-}
-
-fn apply_standby_decay(s: &mut DhwState, cfg: &DhwConfig, now: DateTime<Utc>) {
-    if let Some(end_at) = s.charge_end_at {
-        let hours = (now - end_at).to_std().unwrap_or_default().as_secs_f64() / 3600.0;
-        apply_standby_decay_for_elapsed_hours(s, cfg, hours);
     }
 }
 
@@ -265,7 +267,7 @@ pub(crate) fn break_dhw_continuity(s: &mut DhwState) {
     s.pending_write |= s.quantity.litres().is_some();
     s.clear_quantity();
     s.hot_reference_at = None;
-    s.charge_end_at = None;
+    s.charge_end = None;
     forget_charge(s);
 }
 
@@ -344,6 +346,18 @@ pub(crate) fn apply_dhw_sample(
     cfg: &DhwConfig,
     sample: Option<MeterSample>,
     now: DateTime<Utc>,
+    status: ChargeStatus,
+    lower: Option<WaterTemp>,
+) -> bool {
+    apply_dhw_sample_at(s, cfg, sample, now, Instant::now(), status, lower)
+}
+
+fn apply_dhw_sample_at(
+    s: &mut DhwState,
+    cfg: &DhwConfig,
+    sample: Option<MeterSample>,
+    now: DateTime<Utc>,
+    tick: Instant,
     status: ChargeStatus,
     lower: Option<WaterTemp>,
 ) -> bool {
@@ -505,10 +519,12 @@ pub(crate) fn apply_dhw_sample(
                         };
                     }
                     s.hot_reference_at = None;
-                    s.t1_at_charge_end = t1;
-                    s.hwc_at_charge_end = hwc_c;
+                    s.charge_end = Some(ChargeEnd {
+                        outlet: m.t1(),
+                        observed: tick,
+                        age_at_observation: Duration::ZERO,
+                    });
                     s.effective_t1 = t1;
-                    s.charge_end_at = Some(now);
                 }
                 ChargePhase::Untracked => {
                     s.charge_state = DhwChargeState::Standby;
@@ -519,14 +535,21 @@ pub(crate) fn apply_dhw_sample(
                 ChargePhase::Idle { .. } => {}
             }
             if flow == 0. {
-                apply_standby_decay(s, cfg, now);
+                apply_standby_decay(s, cfg, tick);
             }
         }
     }
     write
 }
 
-fn apply_hot_reference(s: &mut DhwState, r: dhw_hot::Reference, b: Balance) {
+fn apply_hot_reference(
+    s: &mut DhwState,
+    r: dhw_hot::Reference,
+    b: Balance,
+    age_at_observation: Duration,
+    tick: Instant,
+    cfg: &DhwConfig,
+) {
     s.hot_reference_at = Some(r.at);
     s.quantity = Quantity::Known(b);
     s.charge_state = if b.litres() == s.full_litres {
@@ -534,16 +557,19 @@ fn apply_hot_reference(s: &mut DhwState, r: dhw_hot::Reference, b: Balance) {
     } else {
         DhwChargeState::Partial
     };
-    s.t1_at_charge_end = r.t1;
-    s.hwc_at_charge_end = r.lower;
-    s.effective_t1 = r.t1;
-    s.charge_end_at = Some(r.at);
+    s.charge_end = Some(ChargeEnd {
+        outlet: r.t1,
+        observed: tick,
+        age_at_observation,
+    });
+    apply_standby_decay(s, cfg, tick);
     s.charge_phase = ChargePhase::Idle {
         crossover_achieved: false,
     };
     info!(
-        "DHW reference {} (register {:.2} L): {:.1} L at meter time {}",
+        "DHW reference {} (lower {:.1} C, register {:.2} L): {:.1} L at meter time {}",
         r.at,
+        r.lower,
         r.volume,
         b.litres(),
         b.sample().time()
@@ -730,11 +756,15 @@ pub(crate) async fn dhw_tracking_loop(
                         if recent_charge.is_none_or(|charge| {
                             recovered.full_at >= charge - TimeDelta::seconds(60)
                         }) {
-                            if let Some((r, b)) = recovered
+                            let observed_at = Utc::now();
+                            if let Some((r, b, age)) = recovered
                                 .point
-                                .filter(|_| live_heat_available && meter.fresh_at(Utc::now()))
+                                .filter(|_| live_heat_available && meter.fresh_at(observed_at))
+                                .and_then(|(r, b)| {
+                                    Some((r, b, (observed_at - r.at).to_std().ok()?))
+                                })
                             {
-                                apply_hot_reference(&mut s, r, b);
+                                apply_hot_reference(&mut s, r, b, age, Instant::now(), cfg);
                                 recent_charge = None;
                                 should_write = true;
                             } else {
@@ -884,9 +914,7 @@ pub(crate) mod tests {
             last_dhw_heating_at: None,
             last_verified_full_at: None,
             multical_timestamp: Some("2026-01-01T00:00:00Z".to_string()),
-            t1_at_charge_end: 50.0,
-            hwc_at_charge_end: 48.0,
-            charge_end_at: None,
+            charge_end: None,
             effective_t1: 50.0,
             current_t1: WaterTemp::new(50.0),
             current_hwc: WaterTemp::new(48.0),
@@ -973,15 +1001,45 @@ pub(crate) mod tests {
         assert_eq!(partial_charge_litres(200., 220., 1., &cfg), 200.);
     }
 
+    fn after_hours(s: &mut DhwState, hours: u64) -> Instant {
+        let observed = Instant::now();
+        s.charge_end = Some(ChargeEnd {
+            outlet: wt(50.),
+            observed,
+            age_at_observation: Duration::ZERO,
+        });
+        observed + Duration::from_secs(hours * 3600)
+    }
+
+    #[test]
+    fn recovered_charge_includes_archive_age_before_monotonic_decay() {
+        let cfg = test_cfg();
+        let mut s = test_state();
+        let now = Instant::now();
+        let at = Utc::now() - TimeDelta::hours(3);
+        let r = dhw_hot::Reference {
+            at,
+            t1: wt(50.),
+            volume: 1000.,
+            lower: 46.,
+        };
+        let b = Balance::new(sample(Utc::now(), 1000., 50.).validated().unwrap(), 177.).unwrap();
+        apply_hot_reference(&mut s, r, b, Duration::from_secs(10800), now, &cfg);
+        assert_eq!(s.effective_t1, 49.25);
+        assert_eq!(s.charge_state, DhwChargeState::Standby);
+        apply_standby_decay(&mut s, &cfg, now + Duration::from_secs(3600));
+        assert_eq!(s.effective_t1, 49.);
+    }
+
     #[test]
     fn standby_decay_no_charge_end_time_is_noop() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.charge_end_at = None;
+        s.charge_end = None;
         s.effective_t1 = 50.0;
         s.charge_state = DhwChargeState::Full;
 
-        apply_standby_decay(&mut s, &cfg, Utc::now());
+        apply_standby_decay(&mut s, &cfg, Instant::now());
 
         assert_eq!(s.effective_t1, 50.0);
         assert_eq!(s.charge_state, DhwChargeState::Full);
@@ -991,10 +1049,10 @@ pub(crate) mod tests {
     fn standby_decay_at_exact_two_hours_marks_standby() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.t1_at_charge_end = 50.0;
         s.charge_state = DhwChargeState::Full;
 
-        apply_standby_decay_for_elapsed_hours(&mut s, &cfg, 2.0);
+        let now = after_hours(&mut s, 2);
+        apply_standby_decay(&mut s, &cfg, now);
 
         assert_eq!(s.effective_t1, 49.5);
         assert_eq!(s.charge_state, DhwChargeState::Standby);
@@ -1003,10 +1061,8 @@ pub(crate) mod tests {
     #[test]
     fn standby_decay_below_reduced_t1_sets_standby() {
         let cfg = test_cfg();
-        let now = Utc::now();
         let mut s = test_state();
-        s.charge_end_at = Some(now - TimeDelta::hours(40));
-        s.t1_at_charge_end = 50.0;
+        let now = after_hours(&mut s, 40);
         s.charge_state = DhwChargeState::Full;
 
         apply_standby_decay(&mut s, &cfg, now);
@@ -1018,10 +1074,8 @@ pub(crate) mod tests {
     #[test]
     fn standby_decay_under_2h_preserves_full_state() {
         let cfg = test_cfg();
-        let now = Utc::now();
         let mut s = test_state();
-        s.charge_end_at = Some(now - TimeDelta::hours(1));
-        s.t1_at_charge_end = 50.0;
+        let now = after_hours(&mut s, 1);
         s.charge_state = DhwChargeState::Full;
 
         apply_standby_decay(&mut s, &cfg, now);
@@ -1034,10 +1088,10 @@ pub(crate) mod tests {
     fn standby_decay_does_not_override_charging_state_after_two_hours() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.t1_at_charge_end = 50.0;
         s.charge_state = DhwChargeState::ChargingBelow;
 
-        apply_standby_decay_for_elapsed_hours(&mut s, &cfg, 3.0);
+        let now = after_hours(&mut s, 3);
+        apply_standby_decay(&mut s, &cfg, now);
 
         assert_eq!(s.effective_t1, 49.25);
         assert_eq!(s.charge_state, DhwChargeState::ChargingBelow);
@@ -1047,10 +1101,10 @@ pub(crate) mod tests {
     fn standby_decay_below_reduced_t1_does_not_override_active_charging_state() {
         let cfg = test_cfg();
         let mut s = test_state();
-        s.t1_at_charge_end = 50.0;
         s.charge_state = DhwChargeState::ChargingUniform;
 
-        apply_standby_decay_for_elapsed_hours(&mut s, &cfg, 40.0);
+        let now = after_hours(&mut s, 40);
+        apply_standby_decay(&mut s, &cfg, now);
 
         assert!(s.effective_t1 < cfg.reduced_t1);
         assert_eq!(s.charge_state, DhwChargeState::ChargingUniform);
@@ -1406,19 +1460,26 @@ pub(crate) mod tests {
             fn standby_decay_t1_never_increases(
                 cfg in arb_cfg(),
                 t1_end in 40.0..55.0_f64,
-                secs_elapsed in 0u64..200_000,
+                steps in proptest::collection::vec((1u64..3600, -9i64..=9), 2..20),
             ) {
-                let now = Utc::now();
                 let mut s = test_state();
-                s.t1_at_charge_end = t1_end;
+                let mut tick = Instant::now();
+                let mut wall = Utc::now();
+                s.set_point(sample(wall, 1000., t1_end), 100.);
+                s.last_sample = Some(sample(wall, 1000., t1_end).validated().unwrap());
                 s.effective_t1 = t1_end;
-                s.charge_end_at = Some(now - TimeDelta::seconds(secs_elapsed as i64));
-                s.charge_state = DhwChargeState::Full;
-
-                apply_standby_decay(&mut s, &cfg, now);
-
-                prop_assert!(s.effective_t1 <= t1_end,
-                    "effective_t1 {} > t1_at_charge_end {}", s.effective_t1, t1_end);
+                s.charge_end = Some(ChargeEnd { outlet: wt(t1_end), observed: tick, age_at_observation: Duration::ZERO });
+                let mut elapsed = 0;
+                for (seconds, skew) in steps {
+                    let prior = s.effective_t1;
+                    elapsed += seconds;
+                    tick += Duration::from_secs(seconds);
+                    wall += TimeDelta::seconds(10);
+                    let m = sample(wall, 1000., t1_end);
+                    apply_dhw_sample_at(&mut s, &cfg, Some(m), wall + TimeDelta::seconds(9 + skew), tick, ChargeStatus::Idle, Some(wt(45.)));
+                    prop_assert!(s.effective_t1 <= prior);
+                    prop_assert_eq!(s.effective_t1, t1_end - cfg.t1_decay_rate * (elapsed as f64 / 3600.));
+                }
             }
 
             #[test]
