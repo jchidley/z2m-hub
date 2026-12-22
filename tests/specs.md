@@ -446,31 +446,31 @@ Use a **disposable TimescaleDB on loopback**, never the service database. Seed `
 
 Replay a shower preceding a compressor hand-off and a smaller complete draw afterward with transaction-local tables matching sampled integer flow and real T2. The after-heat window includes only the small draw, but the shower remains independently available.
 
-Tests: `pg_tests::pg_draw_history_uses_source_times_and_keeps_preheat_shower`
+Tests: `dhw::pg_tests::pg_draw_history_uses_source_times_and_keeps_preheat_shower`
 
 ### NULL invalidation uses the existing hypertable
 
 Write a NULL marker after a numeric row in a transaction on the seeded TimescaleDB hypertable. A latest-row query must select the marker, not the number. This fixture executes SQL, not a scheduler.
 
-Tests: `pg_tests::pg_invalidation_marker_is_authoritative_on_hypertable`
+Tests: `dhw::pg_tests::pg_invalidation_marker_is_authoritative_on_hypertable`
 
 ### Newest meter row distinguishes missing volume from zero
 
 An older numeric register does not stand in for a newest NULL. A measured zero with valid temperature and flow remains valid; a failed register conversion makes the read unavailable.
 
-Tests: `pg_tests::pg_meter_null_zero_and_conversion_failure`
+Tests: `dhw::pg_tests::pg_meter_null_zero_and_conversion_failure`
 
 ### Live gap recovery reports a range and independent charge dates
 
 Replay the overnight/shower pattern through real SQL and the API view, including slow yield polling and one invalid lower value. The result is a range, not a point, and disappears when stale; changed yield or live DHW heating makes it unavailable. Independent heating and verified-full dates remain distinct.
 
-Tests: `pg_tests::pg_gap_reconciles_an_overnight_shower_without_a_live_point`
+Tests: `dhw::pg_tests::pg_gap_reconciles_an_overnight_shower_without_a_live_point`
 
 ### Restart folds the cumulative register forward from a verified archived charge
 
 An old NULL checkpoint, missing intermediate flow, and meter and status gaps prevent a point but not a register-based range. A later pulse reduces the range once despite a brief live eBUS miss. Fresh archived heat observations also support a range when live eBUS misses; stale archive evidence or active live DHW does not. A 40-second-old register is still usable as a range, not as a point. Stale endpoints, a draw or a hole in the full-charge proof, incomplete later heating, changed heat yield or observed register reversal cannot support the range.
 
-Tests: `pg_tests::pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter`
+Tests: `dhw::pg_tests::pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter`
 
 ### Dated restart gap replays
 
@@ -478,13 +478,13 @@ November 28 yields a 147–157 L range. June 19 yields unknown until a newly tra
 
 The November fixture tests missing history, measured advance, reset, reheat, cooling and NULL invalidation separately. An intervening cold sample also clears the live restart range even if the outlet warms again by the final row. The June fixture verifies the 100 L advance does not become a point and the new charge writes 220 L.
 
-Tests: `pg_tests::pg_november_restart_supports_a_range_but_never_a_point`, `pg_tests::pg_june_restart_stays_unknown_until_a_new_verified_full_charge`
+Tests: `dhw::pg_tests::pg_november_restart_supports_a_range_but_never_a_point`, `dhw::pg_tests::pg_june_restart_stays_unknown_until_a_new_verified_full_charge`
 
 ### Tank display skips invalid samples and keeps each probe’s time
 
 The top and bottom SQL queries find the newest usable observation no more than one hour old, including when newer rows are NULL, nonfinite, bogus, future-dated or for another field. A missing bottom reading does not remove the top reading.
 
-Tests: `pg_tests::pg_tank_probes_return_latest_usable_source_timestamps_independently`
+Tests: `dhw::pg_tests::pg_tank_probes_return_latest_usable_source_timestamps_independently`
 
 ### Latest hot outlet temperature must be usable
 
@@ -492,34 +492,34 @@ Read the newest row of a transaction-local Multical table with a PostgreSQL `rea
 
 A NULL above an older valid temperature must have no measurement timestamp. Reject zero, negative, denormal, nonfinite and boiling temperatures; preserve a cool valid reading and its timestamp.
 
-Tests: `pg_tests::pg_latest_hot_outlet_temperature_must_be_usable`
+Tests: `dhw::pg_tests::pg_latest_hot_outlet_temperature_must_be_usable`
 
 ### Decode a real meter row
 
 Expect a plausible `f64` temperature and RFC 3339 time. The test only checks the timestamp for positive values; zero can also signal the helper’s fallback.
 
-Tests: `pg_tests::pg_row_decoding_returns_f64_and_timestamp`
+Tests: `dhw::pg_tests::pg_row_decoding_returns_f64_and_timestamp`
 
 ### INSERT includes explicit time column
 
 The writer must supply `now()`. The test checks recency, which alone cannot distinguish an explicit timestamp from a server default.
 
-Tests: `pg_tests::pg_insert_includes_explicit_time_column`
+Tests: `dhw::pg_tests::pg_insert_includes_explicit_time_column`
 
 ### Decode all nine `dhw` columns
 
 Check TIMESTAMPTZ, FLOAT8, INTEGER, TEXT and BOOLEAN values against the supplied state.
 
-Tests: `pg_tests::pg_insert_column_types_match_schema`
+Tests: `dhw::pg_tests::pg_insert_column_types_match_schema`
 
 ### Consecutive writes produce distinct rows
 
 Read both rows before rollback. PostgreSQL `now()` uses transaction start, so timestamps may coincide.
 
-Tests: `pg_tests::pg_consecutive_writes_produce_distinct_rows`
+Tests: `dhw::pg_tests::pg_consecutive_writes_produce_distinct_rows`
 
 ### Seeded round trip
 
 Read `multical`, `dhw` and `dhw_capacity`, then round-trip `remaining_litres` exactly within a transaction. Non-negative fallback values alone do not prove the seed reads succeeded.
 
-Tests: `pg_tests::pg_end_to_end_seeded_integration`
+Tests: `dhw::pg_tests::pg_end_to_end_seeded_integration`

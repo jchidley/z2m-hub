@@ -308,7 +308,7 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::dhw::{ChargePhase, DhwChargeState};
+    use crate::dhw::{tests::sample, DhwChargeState};
     use std::{
         sync::{Arc, Mutex as StdMutex},
         time::Duration,
@@ -400,14 +400,9 @@ pub(crate) mod tests {
     #[test]
     fn dhw_write_row_maps_all_dhw_columns_from_state() {
         let mut s = crate::dhw::tests::test_state();
-        s.test_litres(134.5);
-        s.current_t1 = WaterTemp::new(51.23);
-        s.current_hwc = WaterTemp::new(47.89);
-        s.effective_t1 = 49.67;
-        s.charge_state = DhwChargeState::Full;
-        s.charge_phase = ChargePhase::Idle {
-            crossover_achieved: true,
-        };
+        s.set_point(sample(Utc::now(), 1000., 51.23), 134.5);
+        s.test_temperatures(47.89, 49.67);
+        s.test_phase(DhwChargeState::Full, true);
 
         let row = expect_row(&s);
 
@@ -430,13 +425,13 @@ pub(crate) mod tests {
     fn bottom_zone_hot_threshold_at_thirty_degrees() {
         let mut s = crate::dhw::tests::test_state();
 
-        s.current_hwc = WaterTemp::new(30.1);
+        s.test_temperatures(30.1, 50.);
         assert_eq!(expect_row(&s).bottom_zone_hot, Some(true));
 
-        s.current_hwc = WaterTemp::new(30.0);
+        s.test_temperatures(30.0, 50.);
         assert_eq!(expect_row(&s).bottom_zone_hot, Some(false));
 
-        s.current_hwc = WaterTemp::new(20.0);
+        s.test_temperatures(20.0, 50.);
         assert_eq!(expect_row(&s).bottom_zone_hot, Some(false));
     }
 
@@ -450,7 +445,7 @@ pub(crate) mod tests {
             (DhwChargeState::ChargingBelow, "charging_below"),
             (DhwChargeState::ChargingUniform, "charging_uniform"),
         ] {
-            s.charge_state = state;
+            s.test_phase(state, false);
             let row = expect_row(&s);
             assert_eq!(row.charge_state, expected, "wrong string for {state:?}");
         }

@@ -196,7 +196,7 @@ async fn pg_november_restart_supports_a_range_but_never_a_point() {
     let state = test_app_state(dead_test_pg());
     {
         let mut s = state.dhw_state.lock().await;
-        s.last_sample = None;
+        s.cursor = None;
         s.quantity = Quantity::Range(range);
         assert!(!apply_dhw_sample(
             &mut s,
@@ -206,7 +206,7 @@ async fn pg_november_restart_supports_a_range_but_never_a_point() {
             ChargeStatus::Idle,
             Some(wt(41.5))
         ));
-        s.last_sample = Some(
+        s.cursor = Some(
             MeterSample {
                 time: Utc::now(),
                 ..meter
@@ -226,7 +226,7 @@ async fn pg_november_restart_supports_a_range_but_never_a_point() {
     {
         let mut s = cold_state.dhw_state.lock().await;
         s.quantity = Quantity::Range(range);
-        s.last_sample = Some(meter.validated().unwrap());
+        s.cursor = Some(meter.validated().unwrap());
         let cold = sample(meter.time + TimeDelta::seconds(10), 139840., 38.);
         let rebound = sample(meter.time + TimeDelta::seconds(20), 139840., 44.85);
         advance_intermediate_rows(&mut s, &test_cfg(), &[cold, rebound]);
@@ -351,7 +351,7 @@ async fn pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter() {
     let state = test_app_state(dead_test_pg());
     {
         let mut s = state.dhw_state.lock().await;
-        s.last_sample = Some(endpoint.validated().unwrap());
+        s.cursor = Some(endpoint.validated().unwrap());
         s.last_verified_full_at = Some(full);
         s.quantity = Quantity::Gap(fallback);
         remember_phone_estimate(&mut s, endpoint.time + TimeDelta::seconds(40));
@@ -497,7 +497,7 @@ async fn pg_gap_reconciles_an_overnight_shower_without_a_live_point() {
     let estimate = recover().await.unwrap().unwrap();
     {
         let mut s = state.dhw_state.lock().await;
-        s.last_sample = Some(latest.validated().unwrap());
+        s.cursor = Some(latest.validated().unwrap());
         s.last_dhw_heating_at = last_observed_dhw_heating(&pg, end).await.unwrap();
         s.quantity = Quantity::Gap(estimate);
     }
@@ -784,10 +784,10 @@ async fn pg_insert_column_types_match_schema() {
 
     assert!((remaining - 122.222).abs() < f64::EPSILON);
     assert_eq!(model_version, 4);
-    assert!((t1 - s.current_t1.unwrap().celsius()).abs() < f64::EPSILON);
+    assert!((t1 - s.last_sample().unwrap().t1().celsius()).abs() < f64::EPSILON);
     assert!((hwc_storage - s.current_hwc.unwrap().celsius()).abs() < f64::EPSILON);
     assert!((effective_t1 - s.effective_t1).abs() < f64::EPSILON);
-    assert_eq!(charge_state, s.charge_state.to_string());
+    assert_eq!(charge_state, s.charge_state().to_string());
     assert_eq!(crossover, s.crossover_achieved());
     assert_eq!(bottom_zone_hot, s.current_hwc.unwrap().celsius() > 30.0);
 

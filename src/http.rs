@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
-use crate::dhw::{visible_dhw_range, DhwState, DisplayEstimate};
+use crate::dhw::{DhwState, DisplayEstimate};
 use crate::dhw_history;
 use crate::dhw_types::IO_TIMEOUT;
 use crate::ebus::{
@@ -79,12 +79,12 @@ pub(crate) async fn hot_water_snapshot(
     state: AppState,
     now: DateTime<Utc>,
 ) -> Json<serde_json::Value> {
-    let dhw = state.dhw_state.lock().await;
-    let multical_stale = dhw.multical_stale_at(now);
+    let dhw = state.dhw_state.lock().await.view(now);
+    let multical_stale = dhw.multical_stale;
     let inputs_unavailable =
-        multical_stale || dhw.storage_unavailable() || dhw.charge_status_unavailable;
-    let estimate_unknown = multical_stale || dhw.quantity.litres().is_none();
-    let range = visible_dhw_range(&dhw, now);
+        multical_stale || dhw.current_hwc.is_none() || dhw.charge_status_unavailable;
+    let estimate_unknown = dhw.litres.is_none();
+    let range = dhw.range;
     let previous = dhw
         .last_known
         .filter(|(at, _)| *at <= now && estimate_unknown && range.is_none())
@@ -99,7 +99,7 @@ pub(crate) async fn hot_water_snapshot(
     let need_checkpoint = estimate_unknown && range.is_none() && previous.is_none();
     let mut view = serde_json::json!({
         "last_known_estimate":previous,
-        "remaining_litres": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.quantity.litres()) },
+        "remaining_litres": dhw.litres,
         "remaining_litres_range": range.map(|(_, bounds)| bounds),
         "full_litres": dhw.full_litres,
         "last_dhw_heating_at": dhw.last_dhw_heating_at.map(|at| at.to_rfc3339()),
@@ -107,16 +107,15 @@ pub(crate) async fn hot_water_snapshot(
         "hot_reference_at": dhw.hot_reference_at.filter(|_| !estimate_unknown).map(|at|at.to_rfc3339()),
         "effective_t1": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.effective_t1) },
         "charge_state": if estimate_unknown || inputs_unavailable { "unknown".to_string() } else { dhw.charge_state.to_string() },
-        "crossover_achieved": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.crossover_achieved()) },
+        "crossover_achieved": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.crossover_achieved) },
         "t1": if estimate_unknown { serde_json::Value::Null } else { serde_json::json!(dhw.current_t1.map(WaterTemp::celsius)) },
         "charge_status_unavailable": dhw.charge_status_unavailable,
-        "storage_unavailable": dhw.storage_unavailable(),
+        "storage_unavailable": dhw.current_hwc.is_none(),
         "hwc_storage": dhw.current_hwc.map(WaterTemp::celsius),
         "multical_stale": multical_stale,
-        "timestamp": range.map(|(at, _)| at.to_rfc3339()).or_else(|| dhw.multical_timestamp.clone()),
+        "timestamp": range.map(|(at, _)| at.to_rfc3339()).or(dhw.multical_timestamp),
         "ok": true
     });
-    drop(dhw);
     if need_checkpoint {
         if let Ok((litres, at)) =
             tokio::time::timeout(IO_TIMEOUT, state.pg.query_f64(PHONE_CHECKPOINT_QUERY)).await
@@ -386,7 +385,7 @@ pub(crate) fn test_app_state(pg: Arc<dyn PgAccess>) -> AppState {
 mod tests {
     use super::*;
     use crate::dhw::{
-        break_dhw_continuity, remember_phone_estimate, tests::sample, DhwChargeState, Quantity,
+        break_dhw_continuity, remember_phone_estimate, tests::sample, DhwChargeState,
     };
     use crate::ebus::spawn_ebusd_test_server;
     use crate::pg::{
@@ -870,19 +869,13 @@ mod tests {
         let state = test_app_state(dead_test_pg());
         {
             let mut dhw = state.dhw_state.lock().await;
-            dhw.test_litres(91.5);
-            dhw.full_litres = 177.0;
-            dhw.effective_t1 = 47.25;
-            dhw.current_t1 = WaterTemp::new(48.0);
-            dhw.current_hwc = WaterTemp::new(43.5);
-            dhw.charge_state = DhwChargeState::Partial;
-            dhw.charge_phase = crate::dhw::ChargePhase::Idle {
-                crossover_achieved: false,
-            };
-            dhw.multical_timestamp = Some("2026-04-23T08:30:00Z".to_string());
+            let at = "2026-04-23T08:30:00Z".parse().unwrap();
+            dhw.set_point(sample(at, 1000., 48.), 91.5);
+            dhw.test_temperatures(43.5, 47.25);
+            dhw.test_phase(DhwChargeState::Partial, false);
         }
 
-        let Json(resp) = api_hot_water(State(state)).await;
+        let Json(resp) = hot_water_snapshot(state, "2026-04-23T08:30:00Z".parse().unwrap()).await;
 
         assert_eq!(resp["ok"], serde_json::json!(true));
         assert_eq!(resp["remaining_litres"], serde_json::json!(91.5));
@@ -893,7 +886,10 @@ mod tests {
         assert_eq!(resp["t1"], serde_json::json!(48.0));
         assert_eq!(resp["hwc_storage"], serde_json::json!(43.5));
         assert_eq!(resp["multical_stale"], serde_json::json!(false));
-        assert_eq!(resp["timestamp"], serde_json::json!("2026-04-23T08:30:00Z"));
+        assert_eq!(
+            resp["timestamp"],
+            serde_json::json!("2026-04-23T08:30:00+00:00")
+        );
     }
 
     #[tokio::test]
@@ -901,19 +897,13 @@ mod tests {
         let state = test_app_state(dead_test_pg());
         {
             let mut dhw = state.dhw_state.lock().await;
-            dhw.test_litres(91.5);
-            dhw.effective_t1 = 47.25;
-            dhw.current_t1 = WaterTemp::new(48.0);
-            dhw.current_hwc = WaterTemp::new(25.5);
-            dhw.charge_state = DhwChargeState::Partial;
-            dhw.charge_phase = crate::dhw::ChargePhase::Idle {
-                crossover_achieved: true,
-            };
-            dhw.last_sample = None;
-            dhw.multical_timestamp = Some("2026-04-16T10:08:50Z".to_string());
+            let at = "2026-04-16T10:08:50Z".parse().unwrap();
+            dhw.set_point(sample(at, 1000., 48.), 91.5);
+            dhw.test_temperatures(25.5, 47.25);
+            dhw.test_phase(DhwChargeState::Partial, true);
         }
 
-        let Json(resp) = api_hot_water(State(state)).await;
+        let Json(resp) = hot_water_snapshot(state, "2026-04-23T08:30:00Z".parse().unwrap()).await;
 
         assert_eq!(resp["ok"], serde_json::json!(true));
         assert_eq!(resp["remaining_litres"], serde_json::Value::Null);
@@ -923,7 +913,10 @@ mod tests {
         assert_eq!(resp["charge_state"], serde_json::json!("unknown"));
         assert_eq!(resp["hwc_storage"], serde_json::json!(25.5));
         assert_eq!(resp["multical_stale"], serde_json::json!(true));
-        assert_eq!(resp["timestamp"], serde_json::json!("2026-04-16T10:08:50Z"));
+        assert_eq!(
+            resp["timestamp"],
+            serde_json::json!("2026-04-16T10:08:50+00:00")
+        );
     }
 
     #[tokio::test]
@@ -932,24 +925,22 @@ mod tests {
         let now = Utc::now();
         {
             let mut s = state.dhw_state.lock().await;
-            s.last_sample = Some(sample(now, 1000., 46.).validated().unwrap());
-            s.test_litres(210.);
+            s.set_point(sample(now, 1000., 46.), 210.);
             remember_phone_estimate(&mut s, now);
-            break_dhw_continuity(&mut s);
-            s.charge_status_unavailable = true;
-            s.last_sample = Some(
-                sample(now + chrono::TimeDelta::seconds(10), 1010., 46.)
-                    .validated()
-                    .unwrap(),
-            );
-            remember_phone_estimate(&mut s, now + chrono::TimeDelta::seconds(10));
+            s.lose_heat_after_point(sample(now + chrono::TimeDelta::seconds(10), 1010., 46.));
         }
         let Json(view) = api_hot_water(State(state.clone())).await;
         assert!(view["remaining_litres"].is_null());
         assert_eq!(view["last_known_estimate"]["litres"], 210.);
         assert_eq!(view["last_known_estimate"]["sample_at"], now.to_rfc3339());
         let earlier = now - chrono::TimeDelta::minutes(31);
-        state.dhw_state.lock().await.last_known = Some((earlier, DisplayEstimate::Point(210.)));
+        {
+            let mut s = state.dhw_state.lock().await;
+            *s = DhwState::new(177.);
+            s.set_point(sample(earlier, 1000., 46.), 210.);
+            remember_phone_estimate(&mut s, earlier);
+            break_dhw_continuity(&mut s);
+        }
         let Json(view) = api_hot_water(State(state)).await;
         assert_eq!(
             view["last_known_estimate"]["sample_at"],
@@ -967,7 +958,7 @@ mod tests {
             210.,
             at,
         )));
-        state.dhw_state.lock().await.quantity = Quantity::Unknown;
+        *state.dhw_state.lock().await = DhwState::new(177.);
         let Json(view) = api_hot_water(State(state)).await;
         assert!(view["remaining_litres"].is_null());
         assert!(view["last_known_estimate"].is_null());

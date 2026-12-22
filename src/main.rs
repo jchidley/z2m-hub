@@ -9,8 +9,6 @@ mod ebus;
 mod http;
 mod lighting;
 mod pg;
-#[cfg(test)]
-mod pg_tests;
 mod z2m;
 
 use std::collections::HashMap;
