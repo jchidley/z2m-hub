@@ -1,12 +1,12 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::GenericClient;
 use tracing::error;
 
 use crate::config::DatabaseConfig;
 use crate::dhw::DhwState;
-use crate::dhw_types::{MeterSample, IO_TIMEOUT};
+use crate::dhw_types::{MeterSample, IO_TIMEOUT, LIVE_METER_GAP};
 use crate::ebus::WaterTemp;
 
 pub(crate) const PHONE_CHECKPOINT_QUERY: &str = "SELECT remaining_litres::float8, time FROM dhw
@@ -25,7 +25,8 @@ pub(crate) const TANK_BOTTOM_QUERY: &str = "SELECT value::float8, time FROM ebus
 
 pub(crate) const CURRENT_T1_QUERY: &str = "SELECT t1, time FROM ( \
     SELECT dhw_t1::float8 AS t1, time FROM multical \
-    WHERE time >= now() - interval '1 hour' ORDER BY time DESC LIMIT 1 \
+    WHERE time BETWEEN now() - interval '25 seconds' AND now() \
+    ORDER BY time DESC LIMIT 1 \
     ) AS latest WHERE t1 IS NOT NULL";
 
 #[async_trait]
@@ -216,10 +217,30 @@ pub(crate) async fn latest_tank_temperature(
         .then_some(TankTemperature { celsius, sample_at })
 }
 
+fn parse_hot_outlet(
+    celsius: f64,
+    sample_at: String,
+    now: DateTime<Utc>,
+) -> Option<TankTemperature> {
+    let at = DateTime::parse_from_rfc3339(&sample_at)
+        .ok()?
+        .with_timezone(&Utc);
+    (WaterTemp::new(celsius).is_some()
+        && (TimeDelta::zero()..=LIVE_METER_GAP).contains(&(now - at)))
+    .then_some(TankTemperature { celsius, sample_at })
+}
+
+pub(crate) async fn latest_hot_outlet_at(
+    pg: &dyn PgAccess,
+    now: DateTime<Utc>,
+) -> Option<TankTemperature> {
+    let (celsius, sample_at) = pg.query_f64(CURRENT_T1_QUERY).await;
+    parse_hot_outlet(celsius, sample_at, now)
+}
+
 pub(crate) async fn latest_hot_outlet(pg: &dyn PgAccess) -> Option<TankTemperature> {
     let (celsius, sample_at) = pg.query_f64(CURRENT_T1_QUERY).await;
-    (!sample_at.is_empty() && WaterTemp::new(celsius).is_some())
-        .then_some(TankTemperature { celsius, sample_at })
+    parse_hot_outlet(celsius, sample_at, Utc::now())
 }
 
 #[cfg(test)]

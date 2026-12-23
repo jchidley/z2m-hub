@@ -56,12 +56,18 @@ pub(crate) async fn ebusd_command(addr: &str, cmd: &str) -> std::io::Result<Stri
     Ok(buf.trim().to_string())
 }
 
+fn plausible_status01_temp(c: f64) -> bool {
+    c.is_finite()
+        && (-50.0..100.0).contains(&c)
+        && (c == 0.0 || c.abs() >= f64::from(f32::MIN_POSITIVE))
+}
+
 pub(crate) fn classify_charge_status(status: Option<&str>) -> ChargeStatus {
     let pump = status.and_then(|reply| {
         let mut fields = reply.split(';');
         for _ in 0..5 {
             let field = fields.next()?.trim();
-            if field != "-" && !field.parse::<f64>().is_ok_and(f64::is_finite) {
+            if field != "-" && !field.parse::<f64>().is_ok_and(plausible_status01_temp) {
                 return None;
             }
         }
@@ -78,8 +84,16 @@ pub(crate) fn classify_charge_status(status: Option<&str>) -> ChargeStatus {
 pub(crate) fn circuit_temps(status: &str) -> (Option<WaterTemp>, Option<WaterTemp>) {
     let fields: Vec<_> = status.trim().split(';').collect();
     match fields.as_slice() {
-        [flow, ret, _, _, _, "on" | "off" | "overrun" | "hwc"] => {
-            (WaterTemp::parse(flow), WaterTemp::parse(ret))
+        [flow, ret, extra @ .., "on" | "off" | "overrun" | "hwc"] if extra.len() == 3 => {
+            let extra_valid = extra.iter().all(|field| {
+                let field = field.trim();
+                field == "-" || field.parse::<f64>().is_ok_and(plausible_status01_temp)
+            });
+            if extra_valid {
+                (WaterTemp::parse(flow), WaterTemp::parse(ret))
+            } else {
+                (None, None)
+            }
         }
         _ => (None, None),
     }
@@ -106,8 +120,13 @@ pub(crate) async fn read_dhw_circuit(addr: &str) -> DhwCircuitStatus {
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    let dhw_circuit_active = classify_charge_status(Some(&status)) == ChargeStatus::Active;
-    let (flow_temp, return_temp) = circuit_temps(&status);
+    let charge_status = classify_charge_status(Some(&status));
+    let dhw_circuit_active = charge_status == ChargeStatus::Active;
+    let (flow_temp, return_temp) = if charge_status == ChargeStatus::Unknown {
+        (None, None)
+    } else {
+        circuit_temps(&status)
+    };
     DhwCircuitStatus {
         ok: true,
         charging: sfmode == "load" || dhw_circuit_active,
@@ -118,12 +137,15 @@ pub(crate) async fn read_dhw_circuit(addr: &str) -> DhwCircuitStatus {
     }
 }
 
-pub(crate) async fn read_target_temp(addr: &str) -> Option<f64> {
-    ebusd_command(addr, "read -f -c 700 HwcTempDesired")
-        .await
-        .ok()?
-        .parse::<f64>()
-        .ok()
+pub(crate) async fn read_target_temp(addr: &str) -> Option<WaterTemp> {
+    let reply = tokio::time::timeout(
+        IO_TIMEOUT,
+        ebusd_command(addr, "read -f -c 700 HwcTempDesired"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    WaterTemp::parse(&reply)
 }
 
 pub(crate) async fn get_hwc_storage_temp(ebusd_addr: &str) -> Option<WaterTemp> {
@@ -349,5 +371,92 @@ mod tests {
             commands.lock().expect("recorded commands mutex").as_slice(),
             &["read -f -c hmu Status01".to_string(),]
         );
+    }
+
+    #[tokio::test]
+    async fn captured_corrupt_storage_and_status01_values_are_rejected_while_zero_outdoor_is_preserved(
+    ) {
+        let invalid = [
+            "5.55452e-39",
+            "9.01035e-43",
+            "2.15352e-41",
+            "-2039.94",
+            "136.06",
+            "131077",
+            "0",
+            "100",
+            "NaN",
+            "inf",
+        ];
+        for reply in invalid {
+            assert_eq!(WaterTemp::parse(reply), None, "{reply}");
+
+            let commands = Arc::new(StdMutex::new(Vec::new()));
+            let responses = Arc::new(std::collections::HashMap::from([(
+                "read -f -c 700 HwcStorageTemp".to_string(),
+                reply.to_string(),
+            )]));
+            let (addr, server) = spawn_ebusd_test_server(responses, commands).await;
+            assert_eq!(get_hwc_storage_temp(&addr).await, None, "storage {reply}");
+            server.await.expect("ebusd storage server");
+
+            let commands = Arc::new(StdMutex::new(Vec::new()));
+            let responses = Arc::new(std::collections::HashMap::from([(
+                "read -f -c 700 HwcTempDesired".to_string(),
+                reply.to_string(),
+            )]));
+            let (addr, server) = spawn_ebusd_test_server(responses, commands).await;
+            assert_eq!(read_target_temp(&addr).await, None, "target {reply}");
+            server.await.expect("ebusd target server");
+        }
+        for valid in ["44.5", "44.0", "42.5"] {
+            assert!(WaterTemp::parse(valid).is_some(), "{valid}");
+        }
+
+        for status in [
+            "50.0;37.5;5.55452e-39;55.0;49.0;hwc",
+            "50.0;37.5;2.15352e-41;55.0;49.0;off",
+            "50.0;37.5;-2039.94;55.0;49.0;hwc",
+            "50.0;37.5;136.06;55.0;49.0;off",
+            "50.0;37.5;131077;55.0;49.0;hwc",
+            "50.0;37.5;NaN;55.0;49.0;hwc",
+            "50.0;37.5;inf;55.0;49.0;off",
+        ] {
+            assert_eq!(
+                classify_charge_status(Some(status)),
+                ChargeStatus::Unknown,
+                "{status}"
+            );
+            assert_eq!(circuit_temps(status), (None, None), "{status}");
+        }
+
+        assert_eq!(
+            classify_charge_status(Some("50.0;37.5;0.0;55.0;49.0;hwc")),
+            ChargeStatus::Active
+        );
+        assert_eq!(
+            classify_charge_status(Some("50.0;37.5;-5.0;55.0;49.0;off")),
+            ChargeStatus::Idle
+        );
+        assert_eq!(
+            circuit_temps("50.0;37.5;0.0;55.0;49.0;hwc"),
+            (Some(WaterTemp(50.0)), Some(WaterTemp(37.5)))
+        );
+
+        let commands = Arc::new(StdMutex::new(Vec::new()));
+        let responses = Arc::new(std::collections::HashMap::from([
+            ("read -f -c 700 HwcSFMode".to_string(), "auto".to_string()),
+            (
+                "read -f -c hmu Status01".to_string(),
+                "50.0;37.5;2.15352e-41;55.0;49.0;hwc".to_string(),
+            ),
+        ]));
+        let (addr, server) = spawn_ebusd_test_server(responses, commands).await;
+        let circuit = read_dhw_circuit(&addr).await;
+        server.await.expect("ebusd circuit server");
+        assert!(!circuit.dhw_circuit_active);
+        assert!(!circuit.charging);
+        assert_eq!(circuit.flow_temp, None);
+        assert_eq!(circuit.return_temp, None);
     }
 }

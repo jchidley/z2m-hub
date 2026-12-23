@@ -137,6 +137,124 @@ fn recovered_gap_replays_every_intermediate_row() {
 }
 
 #[test]
+fn corrupt_storage_and_status_do_not_cap_or_credit_and_recover_cleanly() {
+    let cfg = test_cfg();
+    let start = Utc::now();
+    let row = |sec, flow| MeterSample {
+        flow: Some(flow),
+        ..sample(start + TimeDelta::seconds(sec), 1000., 46.)
+    };
+    let mut s = DhwState::new(177.);
+    s.set_point(row(0, 0.), 177.);
+    let tick = |s: &mut DhwState, sec, flow, status, lower| {
+        let m = row(sec, flow);
+        apply_dhw_sample(s, &cfg, Some(m), m.time, status, lower);
+    };
+
+    // Baseline idle reading establishes pre-draw lower temperature at 45 C.
+    tick(&mut s, 0, 0., ChargeStatus::Idle, WaterTemp::parse("45.0"));
+    assert_eq!(s.quantity.litres(), Some(177.));
+
+    // Corrupt storage and Status01 replies during draw leave heat unavailable
+    // without triggering a false 148 L cap while measured debits continue.
+    for (sec, raw_lower, raw_status) in [
+        (10, "5.55452e-39", "50.0;37.5;0.0;55.0;49.0;off"),
+        (20, "9.01035e-43", "50.0;37.5;0.0;55.0;49.0;off"),
+        (30, "2.15352e-41", "50.0;37.5;0.0;55.0;49.0;off"),
+        (40, "44.5", "50.0;37.5;2.15352e-41;55.0;49.0;hwc"),
+    ] {
+        let lower = WaterTemp::parse(raw_lower);
+        let status = crate::ebus::classify_charge_status(Some(raw_status));
+        assert!(lower.is_none() || status == ChargeStatus::Unknown);
+        tick(&mut s, sec, 360., status, lower);
+        let DhwCheckpoint::Known(checkpoint) = s.checkpoint() else {
+            panic!("expected known checkpoint at {sec}s");
+        };
+        assert_eq!(checkpoint.charge_state, "unknown");
+        if lower.is_none() {
+            assert_eq!(checkpoint.hwc_storage, None);
+            assert_eq!(checkpoint.bottom_zone_hot, None);
+        }
+    }
+    assert_eq!(s.quantity.litres(), Some(173.));
+
+    // Recovery to 44.5 C restores heat tracking without losing the pre-draw 45 C baseline.
+    tick(
+        &mut s,
+        50,
+        360.,
+        ChargeStatus::Idle,
+        WaterTemp::parse("44.5"),
+    );
+    assert_eq!(s.quantity.litres(), Some(172.));
+    let DhwCheckpoint::Known(checkpoint) = s.checkpoint() else {
+        panic!("expected recovered checkpoint");
+    };
+    assert_eq!(checkpoint.hwc_storage, Some(44.5));
+    assert_eq!(checkpoint.bottom_zone_hot, Some(true));
+    assert_ne!(checkpoint.charge_state, "unknown");
+
+    // Genuine drop below 45 - 5 = 40 C caps at 148 L.
+    tick(
+        &mut s,
+        60,
+        360.,
+        ChargeStatus::Idle,
+        WaterTemp::parse("39.0"),
+    );
+    assert_eq!(s.quantity.litres(), Some(148.));
+
+    // Corrupt storage or Status01 mid-charge breaks charge tracking so completion cannot credit.
+    for (bad_lower, bad_status) in [
+        (WaterTemp::parse("5.55452e-39"), ChargeStatus::Active),
+        (
+            WaterTemp::parse("46.0"),
+            crate::ebus::classify_charge_status(Some("50.0;37.5;2.15352e-41;55.0;49.0;hwc")),
+        ),
+    ] {
+        let mut s = DhwState::new(220.);
+        s.set_point(row(0, 0.), 100.);
+        tick(&mut s, 0, 0., ChargeStatus::Idle, WaterTemp::parse("42.0"));
+        tick(
+            &mut s,
+            10,
+            0.,
+            ChargeStatus::Active,
+            WaterTemp::parse("46.0"),
+        );
+        tick(&mut s, 20, 0., bad_status, bad_lower);
+        tick(&mut s, 30, 0., ChargeStatus::Idle, WaterTemp::parse("46.0"));
+        assert_eq!(s.quantity.litres(), Some(100.));
+        assert!(!s.crossover_achieved());
+    }
+
+    // Corrupt heat readings lasting longer than 3 minutes invalidate the point.
+    let mut s = DhwState::new(177.);
+    s.set_point(row(0, 0.), 120.);
+    tick(&mut s, 0, 0., ChargeStatus::Idle, WaterTemp::parse("44.5"));
+    let mut sec = 10;
+    while sec <= 180 {
+        tick(
+            &mut s,
+            sec,
+            0.,
+            ChargeStatus::Idle,
+            WaterTemp::parse("2.15352e-41"),
+        );
+        assert_eq!(s.quantity.litres(), Some(120.));
+        sec += 10;
+    }
+    tick(
+        &mut s,
+        190,
+        0.,
+        ChargeStatus::Idle,
+        WaterTemp::parse("2.15352e-41"),
+    );
+    assert!(matches!(s.quantity, Quantity::Unknown));
+}
+
+#[test]
 fn december_draw_reconciles_register_and_one_lower_cap() {
     let cfg = crate::config::HubConfig::default().dhw;
     let mut s = DhwState::new(220.);

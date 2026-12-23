@@ -459,6 +459,7 @@ fn register_gap(
     let baseline_yield = yields.iter().rev().find(|(t, _)| *t <= from)?.1?;
     if !baseline_yield.is_finite()
         || baseline_yield < 0.
+        || (baseline_yield > 0. && baseline_yield < f64::from(f32::MIN_POSITIVE))
         || !supports_gap(statuses, from, now, GAP_STATUS_CADENCE, |value| {
             value.as_deref().is_some_and(is_non_dhw_status)
         })
@@ -792,6 +793,45 @@ mod tests {
         }
         let conflicting_anchor = sample(from, 90., 46., 0.);
         assert!(try_gap(&[conflicting_anchor, current], &statuses, &yields, &lower).is_none());
+    }
+
+    #[test]
+    fn gap_rejects_subnormal_yield_and_preserves_genuine_zero_yield() {
+        let from = DateTime::from_timestamp(1_795_998_460, 0).unwrap();
+        let end = from + TimeDelta::minutes(2);
+        let baseline = sample(from, 100., 46., 0.);
+        let current = sample(end, 110., 45., 0.);
+        let anchor = GapAnchor::new(baseline.validated().unwrap(), 200., wt(46.)).unwrap();
+        let cfg = crate::config::HubConfig::default().dhw;
+        let idle = Some("Heating_Compressor_active".to_owned());
+        let statuses = [(from, idle.clone()), (end, idle)];
+        let lower = [(from, Some(46.)), (end, Some(45.5))];
+        let meter = [baseline, current];
+
+        assert!(register_gap(
+            anchor,
+            current.registered().unwrap(),
+            end,
+            &meter,
+            (&statuses, &[(from, Some(0.)), (end, Some(0.))], &lower),
+            &[],
+            &cfg,
+        )
+        .is_some());
+        assert!(register_gap(
+            anchor,
+            current.registered().unwrap(),
+            end,
+            &meter,
+            (
+                &statuses,
+                &[(from, Some(5.55452e-39)), (end, Some(5.55452e-39))],
+                &lower,
+            ),
+            &[],
+            &cfg,
+        )
+        .is_none());
     }
 
     #[test]

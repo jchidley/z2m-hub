@@ -58,11 +58,11 @@ Heat-pump control uses one TCP connection per command to ebusd on `127.0.0.1:888
 
 The server writes `command + "\n"`, shuts down the write side, and reads until EOF. The code assumes ebusd remains line-based and request/response oriented. Commands used today include `read -f -c 700 HwcSFMode`, `read -f -c hmu Status01`, `read -f -c 700 HwcStorageTemp`, and `write -c 700 HwcSFMode load`.
 
-For charge tracking the pump state is decisive; a load request alone is not delivered heat. A valid `Status01` has five finite temperatures (or `-` for individual unavailable temperatures) followed by a recognized pump state: `hwc`, `off`, `on`, or `overrun`.
+For charge tracking the pump state is decisive; a load request alone is not delivered heat. A valid `Status01` has five plausible temperatures between −50°C and `<100°C` excluding nonzero float32 subnormal-scale values while preserving genuine `0°C` and sub-zero outdoor temperatures (or `-` for individual unavailable temperatures), followed by a recognized pump state: `hwc`, `off`, `on`, or `overrun`. `HwcTempDesired` uses the same water-temperature bounds as `HwcStorageTemp` (strictly between 0 and 100°C, excluding float32 subnormal-scale values).
 
 ## PostgreSQL
 
-TimescaleDB stores telemetry and checkpoints. See [configuration](operations.md#services-and-configuration) and [meter validity](dhw.md#measurements). The live status reader checks the newest T1 row within an hour; the separate tank display searches for the latest usable sample. The generic numeric helper’s zero/empty fallback must not decode saved litres.
+TimescaleDB stores telemetry and checkpoints. See [configuration](operations.md#services-and-configuration) and [meter validity](dhw.md#measurements). The live status reader checks the newest T1 row within 25 seconds and not future-dated; the separate tank display searches up to one hour back for the latest usable sample. The generic numeric helper’s zero/empty fallback must not decode saved litres.
 
 [Recovery](dhw.md#recovery) reads the latest `dhw` row and bounded `multical`, `ebusd_poll_text` and `ebusd_poll` history. Consumers making decisions from `dhw` must read the latest row **before** checking for NULL. On timestamp ties a NULL marker wins. A NULL `remaining_litres` means unknown, not the previous numeric estimate. A failed write may leave a stale number visible. The [phone’s dated fallback](#hot-water) is display only.
 

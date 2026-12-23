@@ -135,7 +135,9 @@ fn likely_shower(bounded: &[Meter], litres: f64) -> bool {
     for pair in bounded.windows(2).take(flowing.len()) {
         let row = pair[1];
         through += segment_litres(pair[0], row);
-        let t2 = row.t2.filter(|&v| v > 0.0 && v < 60.0);
+        let t2 = row
+            .t2
+            .filter(|&v| (f64::from(f32::MIN_POSITIVE)..60.0).contains(&v));
         if (2.0..8.0).contains(&through) {
             early.extend(t2);
         } else if through >= 8.0 {
@@ -444,6 +446,9 @@ mod tests {
             ("only idle / late readings", |m| {
                 m[0].t2 = Some(16.5);
                 m[1..9].iter_mut().for_each(|r| r.t2 = None);
+            }),
+            ("subnormal early inlet", |m| {
+                m[1..9].iter_mut().for_each(|r| r.t2 = Some(2.15352e-41));
             }),
             ("rise too cold", |m| {
                 m[1..9].iter_mut().for_each(|r| r.t2 = Some(12.0));

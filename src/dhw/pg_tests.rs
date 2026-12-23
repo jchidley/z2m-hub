@@ -712,6 +712,17 @@ async fn pg_latest_hot_outlet_temperature_must_be_usable() {
             assert_eq!((t1, ts), (0.0, String::new()));
         }
     }
+    pg.execute("DELETE FROM pg_temp.multical WHERE time = now()", &[])
+        .await
+        .unwrap();
+    assert_eq!(get_current_t1(&pg).await, (0.0, String::new()));
+    pg.execute(
+        "INSERT INTO pg_temp.multical VALUES (now() + interval '10 seconds', 48)",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_current_t1(&pg).await, (0.0, String::new()));
     pg.rollback().await.unwrap();
 }
 

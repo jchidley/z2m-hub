@@ -31,7 +31,7 @@ pub(crate) async fn dhw_tracking_loop(
             IO_TIMEOUT,
             pg.query_f64(
                 "SELECT recommended_full_litres, time FROM dhw_capacity \
-                 WHERE time >= now() - interval '90 days' \
+                 WHERE time BETWEEN now() - interval '90 days' AND now() \
                  ORDER BY time DESC LIMIT 1",
             ),
         )

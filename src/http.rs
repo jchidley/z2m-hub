@@ -22,8 +22,8 @@ use crate::ebus::{
 };
 use crate::lighting::{AutomationState, Power};
 use crate::pg::{
-    latest_hot_outlet, latest_tank_temperature, PgAccess, ReconnectingPg, TankProbe,
-    TankTemperature, PHONE_CHECKPOINT_QUERY,
+    latest_hot_outlet, latest_hot_outlet_at, latest_tank_temperature, PgAccess, ReconnectingPg,
+    TankProbe, TankTemperature, PHONE_CHECKPOINT_QUERY,
 };
 use crate::z2m::{send_light, Z2mMessage, LIGHTS};
 
@@ -186,18 +186,27 @@ pub(crate) async fn api_lights_state(State(state): State<AppState>) -> Json<serd
 }
 
 async fn api_dhw_boost(State(state): State<AppState>) -> Json<serde_json::Value> {
-    match ebusd_command(&state.ebusd_addr, "write -c 700 HwcSFMode load").await {
-        Ok(resp) if resp == "done" => {
+    match tokio::time::timeout(
+        IO_TIMEOUT,
+        ebusd_command(&state.ebusd_addr, "write -c 700 HwcSFMode load"),
+    )
+    .await
+    {
+        Ok(Ok(resp)) if resp == "done" => {
             info!("HTTP: DHW boost (HwcSFMode=load) requested");
             Json(serde_json::json!({"ok": true}))
         }
-        Ok(resp) => {
+        Ok(Ok(resp)) => {
             error!("DHW boost unexpected response: {resp}");
             Json(serde_json::json!({"ok": false, "error": resp}))
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             error!("DHW boost failed: {e}");
             Json(serde_json::json!({"ok": false, "error": e.to_string()}))
+        }
+        Err(_) => {
+            error!("DHW boost timed out");
+            Json(serde_json::json!({"ok": false, "error": "timed out"}))
         }
     }
 }
@@ -207,12 +216,27 @@ async fn api_dhw_circuit(State(state): State<AppState>) -> Json<DhwCircuitStatus
 }
 
 async fn api_dhw_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    dhw_status_snapshot(state, None).await
+}
+
+pub(crate) async fn dhw_status_snapshot(
+    state: AppState,
+    now: Option<DateTime<Utc>>,
+) -> Json<serde_json::Value> {
     let circuit = read_dhw_circuit(&state.ebusd_addr).await;
-    let target_temp = read_target_temp(&state.ebusd_addr).await.unwrap_or(0.0);
-    let t1_hot = latest_hot_outlet(state.pg.as_ref())
+    let target_temp = read_target_temp(&state.ebusd_addr)
         .await
-        .map(|reading| reading.celsius);
-    let cylinder_temp = get_hwc_storage_temp(&state.ebusd_addr).await;
+        .map(WaterTemp::celsius)
+        .unwrap_or(0.0);
+    let t1_hot = match now {
+        Some(now) => latest_hot_outlet_at(state.pg.as_ref(), now).await,
+        None => latest_hot_outlet(state.pg.as_ref()).await,
+    }
+    .map(|reading| reading.celsius);
+    let cylinder_temp = tokio::time::timeout(IO_TIMEOUT, get_hwc_storage_temp(&state.ebusd_addr))
+        .await
+        .ok()
+        .flatten();
 
     Json(serde_json::json!({
         "ok": true,
@@ -1139,7 +1163,8 @@ mod tests {
             ..test_app_state(pg)
         };
 
-        let Json(resp) = api_dhw_status(State(state)).await;
+        let Json(resp) =
+            dhw_status_snapshot(state, Some("2026-04-11T11:15:10Z".parse().unwrap())).await;
 
         assert_eq!(resp["ok"], serde_json::json!(true));
         assert_eq!(resp["charging"], serde_json::json!(true));
@@ -1218,7 +1243,8 @@ mod tests {
             ..test_app_state(pg)
         };
 
-        let Json(resp) = api_dhw_status(State(state)).await;
+        let Json(resp) =
+            dhw_status_snapshot(state, Some("2026-04-11T11:15:10Z".parse().unwrap())).await;
 
         assert_eq!(resp["ok"], serde_json::json!(true));
         assert_eq!(resp["charging"], serde_json::json!(false));
@@ -1240,5 +1266,62 @@ mod tests {
         );
 
         ebusd.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dhw_status_rejects_stale_or_future_outlet_and_corrupt_target() {
+        let now: DateTime<Utc> = "2026-12-23T12:00:00Z".parse().unwrap();
+        for (ts, expected_t1) in [
+            ("2026-12-23T11:59:35Z", Some(45.2)),
+            ("2026-12-23T11:59:34Z", None),
+            ("2026-12-23T11:00:00Z", None),
+            ("2026-12-23T12:00:05Z", None),
+            ("not-a-timestamp", None),
+        ] {
+            let pg = Arc::new(FakePg::default().with_query_result(CURRENT_T1_QUERY, 45.2, ts));
+            let socket = refusing_socket();
+            let state = AppState {
+                ebusd_addr: socket.local_addr().unwrap().to_string(),
+                ..test_app_state(pg)
+            };
+            let Json(resp) = dhw_status_snapshot(state, Some(now)).await;
+            assert_eq!(
+                resp["t1_hot"].as_f64(),
+                expected_t1,
+                "unexpected t1_hot for {ts}: {resp}"
+            );
+        }
+
+        for target in ["NaN", "inf", "5.55452e-39", "-2039.94", "131077"] {
+            let commands = Arc::new(StdMutex::new(Vec::new()));
+            let responses = Arc::new(HashMap::from([
+                ("read -f -c 700 HwcSFMode".to_string(), "auto".to_string()),
+                (
+                    "read -f -c hmu Status01".to_string(),
+                    "55.0;38.5;2.15352e-41;60.0;48.2;hwc".to_string(),
+                ),
+                (
+                    "read -f -c 700 HwcTempDesired".to_string(),
+                    target.to_string(),
+                ),
+                (
+                    "read -f -c 700 HwcStorageTemp".to_string(),
+                    "44.5".to_string(),
+                ),
+            ]));
+            let (ebusd_addr, ebusd) = spawn_ebusd_test_server(responses, commands).await;
+            let state = AppState {
+                ebusd_addr,
+                ..test_app_state(dead_test_pg())
+            };
+            let Json(resp) = dhw_status_snapshot(state, Some(now)).await;
+            ebusd.await.unwrap();
+            assert_eq!(resp["target_temp"], serde_json::json!(0.0), "{target}");
+            assert_eq!(resp["dhw_circuit_active"], serde_json::json!(false));
+            assert_eq!(resp["charging"], serde_json::json!(false));
+            assert!(resp["flow_temp"].is_null());
+            assert!(resp["return_temp"].is_null());
+            assert_eq!(resp["cylinder_temp"], serde_json::json!(44.5));
+        }
     }
 }

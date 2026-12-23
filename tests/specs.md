@@ -200,9 +200,9 @@ Tests: `http::tests::dhw_boost_transport_failures_include_ok_false_and_error_tex
 
 ### Malformed target and storage readings
 
-Default target to 0.0 and storage to null independently. Preserve valid `sfmode`, `return_temp`, charging and `t1_hot`.
+Default target to 0.0 and storage to null independently. Preserve valid `sfmode`, `return_temp`, charging and `t1_hot`. Reject stale (over 25 s), future-dated or invalid `t1_hot` timestamps, non-finite/subnormal/out-of-range targets, and corrupt `Status01` replies.
 
-Tests: `http::tests::dhw_status_malformed_numeric_replies_default_only_the_affected_fields`
+Tests: `http::tests::dhw_status_malformed_numeric_replies_default_only_the_affected_fields`, `http::tests::dhw_status_rejects_stale_or_future_outlet_and_corrupt_target`
 
 ### Cache slashless non-bridge topics for dashboard reads and toggles
 
@@ -304,9 +304,9 @@ Tests: `dhw_hot::tests::replay_debits_before_confirmation_and_during_lower_gap_w
 
 ### Meter and temperature discontinuities invalidate the estimate
 
-Missing, aged or invalid meter samples, backward/reset registers, and a source-time gap invalidate the old point. A missing heat read breaks charge continuity immediately; a prolonged heat outage also invalidates the balance.
+Missing, aged or invalid meter samples, backward/reset registers, and a source-time gap invalidate the old point. A missing heat read breaks charge continuity immediately; a prolonged heat outage also invalidates the balance. Corrupt storage and `Status01` replies do not cap or credit and recover cleanly once valid inputs return.
 
-Tests: `dhw::tests::invalid_or_discontinuous_inputs_never_resume_the_old_point`, `dhw::tests::missing_heat_never_refills_or_carries_a_point_across_a_long_gap`
+Tests: `dhw::tests::invalid_or_discontinuous_inputs_never_resume_the_old_point`, `dhw::tests::missing_heat_never_refills_or_carries_a_point_across_a_long_gap`, `dhw::tests::corrupt_storage_and_status_do_not_cap_or_credit_and_recover_cleanly`
 
 ### An invalidation survives a failed write
 
@@ -424,9 +424,9 @@ Tests: `ebus::tests::unavailable_circuit_temperatures_are_not_zero`
 
 ### Storage helper rejects unusable readings
 
-Only accept numeric `HwcStorageTemp` strictly between 0 and 100°C, excluding float32 subnormal-scale values. Reject failed or malformed reads.
+Only accept numeric `HwcStorageTemp` and `HwcTempDesired` strictly between 0 and 100°C, excluding float32 subnormal-scale values. Reject failed or malformed reads.
 
-Tests: `ebus::tests::storage_helper_rejects_unusable_readings`
+Tests: `ebus::tests::storage_helper_rejects_unusable_readings`, `ebus::tests::captured_corrupt_storage_and_status01_values_are_rejected_while_zero_outdoor_is_preserved`
 
 ### Charging helper reads physical pump mode
 
@@ -464,9 +464,9 @@ Tests: `dhw_gap::tests::refresh_checks_archived_rise_after_live_minimum`
 
 ### Conflicting heat or meter evidence rules out gap recovery
 
-Reject missing or changed heat-yield evidence, observed reheat, a materially warming lower probe, a conflicting anchor, a register reversal and an intervening cold outlet reading.
+Reject missing or changed heat-yield evidence, observed reheat, a materially warming lower probe, a conflicting anchor, a register reversal and an intervening cold outlet reading. Reject nonzero float32-subnormal `YieldHwc` baselines while preserving genuine zero yield.
 
-Tests: `dhw_gap::tests::gap_refuses_reheat_unproven_history_and_contradictory_meter_rows`
+Tests: `dhw_gap::tests::gap_refuses_reheat_unproven_history_and_contradictory_meter_rows`, `dhw_gap::tests::gap_rejects_subnormal_yield_and_preserves_genuine_zero_yield`
 
 ### Each missing live reading uses its own archive deadline
 
@@ -544,7 +544,7 @@ Tests: `dhw::pg_tests::pg_tank_probes_return_latest_usable_source_timestamps_ind
 
 Read the newest row of a transaction-local Multical table with a PostgreSQL `real` hot outlet column.
 
-A NULL above an older valid temperature must have no measurement timestamp. Reject zero, negative, denormal, nonfinite and boiling temperatures; preserve a cool valid reading and its timestamp.
+A NULL above an older valid temperature must have no measurement timestamp. Reject zero, negative, denormal, nonfinite, boiling, stale (over 25 s) and future-dated temperatures; preserve a cool valid fresh reading and its timestamp.
 
 Tests: `dhw::pg_tests::pg_latest_hot_outlet_temperature_must_be_usable`
 
