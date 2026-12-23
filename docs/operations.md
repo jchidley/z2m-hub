@@ -46,14 +46,12 @@ For an **authorized** release:
 3. Verify the running executable against the staged checksum, service status, Zigbee connection, dashboard and live API. Do not issue actuator commands as smoke tests.
 4. Replace the checkpoint below with the date, tested source including local changes, running hash, rollback location, checks and limitations.
 
-## Staged release
-
-2026-12-23 UTC: clean source `ed818bc`, ARM64 SHA-256 `66f455bf9c1d92492960e3e166ba05fa89a9ba0b5725287aea03f17e1bea53f7`, verified (`ldd` clean) at `/var/tmp/z2m-hub-ed818bc.q0VZ8vIw/z2m-hub` on pi5data. Staged loopback config `/var/tmp/z2m-hub-ed818bc.q0VZ8vIw/z2m-hub.toml` (SHA-256 `052df63ad251bc6108b7b7991b7c3ef7fd91fcfbec5e9599fb6fc6e727220a96`) changes only `[database].host` from `"10.0.1.230"` to `"127.0.0.1"`. Verified rollback backups in `/var/backups/z2m-hub/20261223T120701Z-pre-f5dac31.LknaWK6t/`: `z2m-hub` (SHA-256 `7270270f77c4e710f08daf561762c7670c07b0de6e4a5a9e88fdaed16459eb78`) and `z2m-hub.toml` (SHA-256 `68ff136a265254cf6126c33192460dbb66a6a46f0772d71f2641b337d8a611c2`), matching the running executable and installed `/etc/z2m-hub.toml`.
-
-**Not installed**: at 13:16:15 UTC forced eBUS reads disagreed — `hmu RunDataStatuscode` reported `heat_compressor_active`, `hmu Status01` reported `30.0;25.0;-;-;-;on`, and `700 HwcSFMode` still reported `load`. No restart scheduled. Earlier staged `f5dac31` remains at `/var/tmp/z2m-hub-f5dac31.77pJG03K/z2m-hub` (SHA-256 `7cffc28985b7ecbbcfd1ec105866f6b99bb3eea0e7f75eb245a5a3a77d2bb212`, superseded by `ed818bc`).
-
 ## Last recorded release
 
-2026-12-02 15:46:05 UTC, pi5data: lighting changes tested locally on `17c8523` before commit. Running ARM64 SHA-256 `7270270f77c4e710f08daf561762c7670c07b0de6e4a5a9e88fdaed16459eb78`. The charge guard passed; the hub reconnected and served the dashboard and light state. A 42 lx skip confirmed the 35 lx gate, not physical switching. This is not a current host check.
+2026-12-23 13:39:29 UTC, pi5data: clean source `ed818bc` (docs commit `29a833c` added after build; code-identical). Running ARM64 SHA-256 `66f455bf9c1d92492960e3e166ba05fa89a9ba0b5725287aea03f17e1bea53f7` (`MainPID=2629872`, `NRestarts=0`) and loopback `/etc/z2m-hub.toml` SHA-256 `052df63ad251bc6108b7b7991b7c3ef7fd91fcfbec5e9599fb6fc6e727220a96` (`[database].host = "127.0.0.1"`, only change from prior config).
 
-Verified prior binary at release: `/var/backups/z2m-hub/20261202T154604Z-hall-landing.UswVDlCa/z2m-hub`.
+Immediately before restart (`13:39:26 UTC`), forced eBUS reads agreed DHW was idle: `hmu RunDataStatuscode` = `Heating_Compressor_active`, `hmu Status01` = `29.0;25.5;-;-;-;on`, and `700 HwcSFMode` = `auto`. Post-deploy checks verified matching `/proc/2629872/exe`, `/usr/local/bin/z2m-hub`, and `/etc/z2m-hub.toml` hashes; startup logs `Loaded config from /etc/z2m-hub.toml`, `full_litres=220`, `Configured PostgreSQL target at 127.0.0.1:5432`, `Connected to Z2M` (`2.9.1`), and `HTTP server listening on port 3030`; HTTP 200 on `/`; `ok: true` on `/api/hot-water`, `/api/dhw/circuit`, `/api/lights`, and `/api/dhw/draws`; and live `landing_motion` (`34.0 lx`) / `hall_motion` handling. No actuator smoke tests were issued.
+
+Limitations: `/api/hot-water` reported `remaining_litres: null` (`charge_state: "unknown"`, `hwc_storage: 43.0°C`, `last_recorded_estimate: 0.0 L` at `13:19:56 UTC`) and `/api/dhw/draws` reported `history_incomplete: true`, consistent with the fail-closed `13:13:32–13:20:52 UTC` `08.hmu.HW5103.csv` status-case window documented in [docs/review-2026-12-23.md](review-2026-12-23.md#ebus-boundary-audit). Physical lamp operation remains unverified remotely.
+
+Verified rollback backups at `/var/backups/z2m-hub/20261223T120701Z-pre-f5dac31.LknaWK6t/`: `z2m-hub` (2 Dec binary, SHA-256 `7270270f77c4e710f08daf561762c7670c07b0de6e4a5a9e88fdaed16459eb78`) and `z2m-hub.toml` (SHA-256 `68ff136a265254cf6126c33192460dbb66a6a46f0772d71f2641b337d8a611c2`).

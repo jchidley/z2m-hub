@@ -2,7 +2,6 @@
 
 ## Engineering
 
-- [ ] Update `/etc/z2m-hub.toml` on `pi5data` from `host = "10.0.1.230"` to `host = "127.0.0.1"` (separate approved host-config change, coordinated with a post-charge release restart). See [services and configuration](docs/operations.md#services-and-configuration) and [staged release](docs/operations.md#staged-release).
 - [ ] Investigate why pi5data loses its Wi-Fi SSID and sometimes takes hours to reconnect. See the [host, database and ingestion correlation](docs/review-2026-12-23.md#connectivity).
 - [ ] Check for cold low-flow delivery while a positive estimate is visible. The [December review](docs/review-2026-12-23.md#hot-water) found no supporting case for changing thermal caps.
 
