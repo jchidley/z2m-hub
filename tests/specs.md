@@ -486,6 +486,12 @@ Idle meter-only rows before a draw preserve the lower baseline. Apply the cap st
 
 Tests: `dhw::tests::intermediate_idle_rows_preserve_pre_draw_lower`
 
+### December draw and thermal debit
+
+Replay the [6 December draw](fixtures/dhw-2026-12-06.csv) against all 95 checkpoints and a control without the live lower probe. The first active-charge checkpoint caps at 148 L after the measured debit. The difference stays constant through the remaining register pulses.
+
+Tests: `dhw::tests::december_draw_reconciles_register_and_one_lower_cap`
+
 ## Real PostgreSQL integration
 
 Use a **disposable TimescaleDB on loopback**, never the service database. Seed `multical`, `dhw` and `dhw_capacity` with recent synthetic rows first. Set `Z2M_TEST_PG_URL` to the fixture URL with the single explicit host `127.0.0.1`, then run `cargo test --locked -- --ignored`. Do not load service credentials. Wrap every write test in a transaction and roll it back.

@@ -137,6 +137,75 @@ fn recovered_gap_replays_every_intermediate_row() {
 }
 
 #[test]
+fn december_draw_reconciles_register_and_one_lower_cap() {
+    let cfg = crate::config::HubConfig::default().dhw;
+    let mut s = DhwState::new(220.);
+    let mut uncapped = None;
+    let mut integrated = 0.;
+    let mut writes = 0;
+    let mut last = None;
+    let mut charging = false;
+    // Source buckets are not checkpoint times. Replay the inferred pairing,
+    // not an invented lower-probe series in the no-write intervals.
+    for line in include_str!("../../tests/fixtures/dhw-2026-12-06.csv")
+        .lines()
+        .skip(1)
+    {
+        let fields: Vec<_> = line.split(',').collect();
+        let [time, flow, volume, outlet, lower, expected, written] = fields.as_slice() else {
+            panic!("{line}")
+        };
+        let time: DateTime<Utc> = format!("2026-12-06T{time}Z").parse().unwrap();
+        let flow: f64 = flow.parse().unwrap();
+        let meter = MeterSample {
+            flow: Some(flow),
+            ..sample(time, volume.parse().unwrap(), outlet.parse().unwrap())
+        };
+        if last.is_none() {
+            s.set_point(meter, 220.);
+            s.test_phase(DhwChargeState::Full, true);
+            uncapped = Balance::new(meter.validated().unwrap(), 220.);
+        } else {
+            assert_eq!(Some(time - TimeDelta::seconds(10)), last);
+            integrated += flow / 360.;
+        }
+        last = Some(time);
+        let control = uncapped.as_mut().unwrap();
+        assert!(control.advance(meter, None, &cfg));
+        charging |= *written == "15:07:16";
+        let status = if charging {
+            ChargeStatus::Active
+        } else {
+            ChargeStatus::Idle
+        };
+        let probe = lower.parse().ok().map(wt);
+        let write = apply_dhw_sample(
+            &mut s,
+            &cfg,
+            Some(meter),
+            time + TimeDelta::seconds(16),
+            status,
+            probe,
+        );
+        assert_eq!(write, !expected.is_empty(), "{line}");
+        if write {
+            writes += 1;
+            let litres = s.quantity.litres().unwrap();
+            assert!(
+                (litres - expected.parse::<f64>().unwrap()).abs() < 1e-8,
+                "{line}"
+            );
+            let cap = if charging { 17.901220703125 } else { 0. };
+            assert!((control.litres() - litres - cap).abs() < 1e-8, "{line}");
+        }
+    }
+    assert_eq!(writes, 95);
+    assert!((integrated - 104.08055556).abs() < 1e-8);
+    assert!((uncapped.unwrap().litres() - 119.99823134).abs() < 1e-8);
+    assert_eq!(s.charge_state(), DhwChargeState::ChargingBelow);
+}
+
+#[test]
 fn intermediate_idle_rows_preserve_pre_draw_lower() {
     let cfg = test_cfg();
     let start = Utc::now();
