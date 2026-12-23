@@ -222,7 +222,7 @@ pub(crate) async fn restart_range(
     }))
 }
 
-const GAP_LOOKBACK: TimeDelta = TimeDelta::hours(24);
+pub(crate) const GAP_LOOKBACK: TimeDelta = TimeDelta::hours(24);
 const GAP_STATUS_CADENCE: TimeDelta = TimeDelta::minutes(15);
 const GAP_YIELD_CADENCE: TimeDelta = TimeDelta::hours(1);
 const GAP_YIELD_TAIL: TimeDelta = TimeDelta::minutes(15);
@@ -444,6 +444,7 @@ fn register_gap(
     now: DateTime<Utc>,
     meter: &[MeterSample],
     heat: (&History<String>, &History<f64>, &History<f64>),
+    live: &[(DateTime<Utc>, WaterTemp)],
     cfg: &DhwConfig,
 ) -> Option<GapEstimate> {
     let (statuses, yields, lower) = heat;
@@ -485,7 +486,15 @@ fn register_gap(
         last_lower: anchor.lower,
         thermal_limit: None,
     };
-    let mut lower = lower.iter().filter(|(time, _)| *time > from).peekable();
+    // Live observations can contradict the archive, but cannot fill its
+    // coverage gaps or extend its expiry. Merge only after checking both.
+    let mut observations = lower.to_vec();
+    observations.extend(live.iter().map(|&(at, temp)| (at, Some(temp.celsius()))));
+    observations.sort_by_key(|&(at, _)| at);
+    let mut lower = observations
+        .iter()
+        .filter(|(time, _)| *time > from && *time <= now)
+        .peekable();
     for &sample in meter {
         estimate.observe(sample, cfg)?;
         while let Some((_, value)) = lower.next_if(|(time, _)| *time <= sample.time) {
@@ -527,6 +536,7 @@ pub(crate) fn test_gap(
             &[(from, Some(50.)), (current.time, Some(50.))],
             &[(from, Some(46.)), (lower_at, Some(41.2))],
         ),
+        &[],
         cfg,
     )
     .unwrap()
@@ -537,8 +547,8 @@ pub(crate) async fn recover_register_gap(
     anchor: GapAnchor,
     current: MeterSample,
     now: DateTime<Utc>,
-    live_status: ChargeStatus,
-    live_lower: Option<WaterTemp>,
+    (live_status, live_lower): (ChargeStatus, Option<WaterTemp>),
+    previous_lower: &[(DateTime<Utc>, WaterTemp)],
     cfg: &DhwConfig,
 ) -> Result<Option<GapEstimate>, tokio_postgres::Error> {
     let Some(live_current) = current.registered() else {
@@ -580,6 +590,7 @@ pub(crate) async fn recover_register_gap(
         now,
         &meter,
         (&statuses, &yields, &lower),
+        previous_lower,
         cfg,
     )
     .and_then(|mut estimate| {
@@ -652,6 +663,7 @@ mod tests {
                 end,
                 &meter,
                 (&statuses, &yields, lower),
+                &[],
                 &cfg,
             )
             .unwrap()
@@ -684,6 +696,40 @@ mod tests {
         assert_eq!(check(&lower).litres(), LitresRange { min: 0., max: 138. });
     }
 
+    proptest::proptest! {
+        #[test]
+        fn refresh_checks_archived_rise_after_live_minimum(
+            delay in 1i64..50, rise in 0u8..31
+        ) {
+            let from = Utc::now();
+            let t = |sec| from + TimeDelta::seconds(sec);
+            let base = sample(from, 100., 46., 0.);
+            let current = sample(t(120), 100., 46., 0.);
+            let anchor = GapAnchor::new(base.validated().unwrap(), 200., wt(46.)).unwrap();
+            let idle = Some("Standby".to_owned());
+            let statuses = [(from, idle.clone()), (t(120), idle)];
+            let yields = [(from, Some(50.)), (t(120), Some(50.))];
+            // A warmer reading before the live minimum is legitimate. A later
+            // rise cannot be hidden by a further fall before refresh.
+            let archived = [
+                (from, Some(46.)),
+                (t(20), Some(44.)),
+                (t(60 + delay), Some(40. + f64::from(rise) / 10.)),
+                (t(120), Some(39.)),
+            ];
+            let gap = register_gap(
+                anchor,
+                current.registered().unwrap(),
+                t(120),
+                &[base, current],
+                (&statuses, &yields, &archived),
+                &[(t(60), wt(40.))],
+                &crate::config::HubConfig::default().dhw,
+            );
+            proptest::prop_assert_eq!(gap.is_some(), rise <= 10);
+        }
+    }
+
     #[test]
     fn gap_refuses_reheat_unproven_history_and_contradictory_meter_rows() {
         let from = DateTime::from_timestamp(1_795_998_460, 0).unwrap();
@@ -705,6 +751,7 @@ mod tests {
                     end,
                     m,
                     (s, y, l),
+                    &[],
                     &cfg,
                 )
             };
@@ -765,6 +812,7 @@ mod tests {
             end,
             &[baseline, current],
             (&statuses, &yields, &lower_hist),
+            &[],
             &cfg,
         )
         .unwrap();
@@ -814,6 +862,7 @@ mod tests {
                     first_end,
                     &[baseline, current],
                     (&statuses, &yields, &lower_hist),
+                    &[],
                     &cfg,
                 )
                 .unwrap();

@@ -446,6 +446,12 @@ Interleave registered draws, outages and archive reconstruction that misses a br
 
 Tests: `dhw::tests::refresh_preserves_live_caps_across_draws_and_outages`
 
+### Interleaved live and archived lower readings
+
+Reject archived rises over 1°C after a live-only minimum even when the current probe is absent and the archive subsequently cools. Earlier warm readings and rises of exactly 1°C remain valid.
+
+Tests: `dhw_gap::tests::refresh_checks_archived_rise_after_live_minimum`
+
 ### Conflicting heat or meter evidence rules out gap recovery
 
 Reject missing or changed heat-yield evidence, observed reheat, a materially warming lower probe, a conflicting anchor, a register reversal and an intervening cold outlet reading.

@@ -328,8 +328,8 @@ async fn pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter() {
             anchor,
             endpoint,
             endpoint.time,
-            ChargeStatus::Idle,
-            Some(wt(45.5)),
+            (ChargeStatus::Idle, Some(wt(45.5))),
+            &[],
             &cfg,
         )
     };
@@ -340,8 +340,8 @@ async fn pg_restart_rebuilds_range_from_full_charge_and_cumulative_meter() {
             anchor,
             endpoint,
             endpoint.time + TimeDelta::seconds(40),
-            status,
-            None,
+            (status, None),
+            &[],
             &cfg,
         )
     };
@@ -489,11 +489,27 @@ async fn pg_gap_reconciles_an_overnight_shower_without_a_live_point() {
             anchor,
             latest,
             end,
-            ChargeStatus::Idle,
-            Some(wt(45.5)),
+            (ChargeStatus::Idle, Some(wt(45.5))),
+            &[],
             &cfg,
         )
     };
+    // The last archived 45.5°C reading follows a live-only minimum.
+    // Without a current probe, the archive must still respect that minimum.
+    for (minimum, supported) in [(44.5, true), (44.49, false)] {
+        let refreshed = dhw_gap::recover_register_gap(
+            &pg,
+            anchor,
+            latest,
+            end,
+            (ChargeStatus::Idle, None),
+            &[(end - TimeDelta::seconds(30), wt(minimum))],
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed.is_some(), supported);
+    }
     let estimate = recover().await.unwrap().unwrap();
     {
         let mut s = state.dhw_state.lock().await;

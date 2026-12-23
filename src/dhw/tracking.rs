@@ -62,6 +62,7 @@ pub(crate) async fn dhw_tracking_loop(
         }
     }
 
+    let mut live_lower = std::collections::VecDeque::new();
     let mut first = true;
     let mut recent_charge = None;
     let mut previous_status = ChargeStatus::Unknown;
@@ -116,6 +117,12 @@ pub(crate) async fn dhw_tracking_loop(
         }
 
         let now = Utc::now();
+        while live_lower
+            .front()
+            .is_some_and(|&(at, _)| at < now - dhw_gap::GAP_LOOKBACK)
+        {
+            live_lower.pop_front();
+        }
         let mut s = state.lock().await;
         if let Some(reason) = meter_problem {
             invalidate_dhw(&mut s, reason);
@@ -181,15 +188,16 @@ pub(crate) async fn dhw_tracking_loop(
                 if let Some(anchor) = gap_anchor {
                     if s.quantity.litres().is_none() && meter.range_fresh_at(Utc::now()) {
                         drop(s);
+                        let previous_lower = live_lower.make_contiguous();
                         let gap = pg
                             .with_timeout(|client| async move {
                                 dhw_gap::recover_register_gap(
                                     &client,
                                     anchor,
                                     meter,
-                                    Utc::now(),
-                                    charge_status,
-                                    hwc,
+                                    now,
+                                    (charge_status, hwc),
+                                    previous_lower,
                                     cfg,
                                 )
                                 .await
@@ -227,6 +235,11 @@ pub(crate) async fn dhw_tracking_loop(
             }
         }
         remember_gap_anchor(&mut s, Utc::now(), charge_status, hwc);
+        if charge_status == ChargeStatus::Active {
+            live_lower.clear();
+        } else if let Some(temp) = hwc {
+            live_lower.push_back((now, temp));
+        }
         remember_phone_estimate(&mut s, Utc::now());
         persist_dhw_tick(&mut s, should_write, pg.as_ref()).await;
         drop(s);
