@@ -24,7 +24,8 @@ full_litres_max = 220.0
 
 [database]
 # PostgreSQL connection (TimescaleDB on pi5data)
-host = "pi5data.chidley.home"
+# Use an explicit remote hostname when the hub runs elsewhere.
+host = "127.0.0.1"
 port = 5432
 dbname = "energy"
 user = "energy"

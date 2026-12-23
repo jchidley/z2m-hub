@@ -40,7 +40,7 @@ fn default_full_litres_max() -> f64 {
 }
 
 fn default_db_host() -> String {
-    "pi5data.chidley.home".to_string()
+    "127.0.0.1".to_string()
 }
 fn default_db_port() -> u16 {
     5432
@@ -224,7 +224,7 @@ mod tests {
 
         let cfg = HubConfig::load(&missing);
 
-        assert_eq!(cfg.database.host, "pi5data.chidley.home");
+        assert_eq!(cfg.database.host, "127.0.0.1");
         assert_eq!(cfg.dhw.full_litres, 220.0);
         assert_eq!(cfg.dhw.t1_decay_rate, 0.25);
         assert_eq!(cfg.dhw.full_litres_min, 160.0);
@@ -247,10 +247,28 @@ gap_dissolved = 2.0
         )
         .expect("config should parse");
 
-        assert_eq!(cfg.database.host, "pi5data.chidley.home");
+        assert_eq!(cfg.database.host, "127.0.0.1");
         assert_eq!(cfg.dhw.full_litres, 190.0);
         assert_eq!(cfg.dhw.full_litres_min, 160.0);
         assert_eq!(cfg.dhw.full_litres_max, 220.0);
+    }
+
+    #[test]
+    fn local_example_and_explicit_remote_database_targets() {
+        let example = include_str!("../z2m-hub.toml");
+        let local = HubConfig::parse(example).unwrap().database;
+        assert_eq!(local.host, DatabaseConfig::default().host);
+        let remote = HubConfig::parse(
+            &example
+                .replace("127.0.0.1", "db.example.org")
+                .replace("port = 5432", "port = 6543"),
+        )
+        .unwrap()
+        .database;
+        assert_eq!(remote.host, "db.example.org");
+        assert_eq!(remote.port, 6543);
+        assert_eq!(remote.user, local.user);
+        assert_eq!(remote.dbname, local.dbname);
     }
 
     #[test]

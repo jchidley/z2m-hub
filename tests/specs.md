@@ -232,6 +232,12 @@ Tests: `pg::tests::query_fallback_returns_zero_defaults_on_transport_failure`
 
 Tests: `pg::tests::reconnecting_reader_returns_zero_defaults_when_connect_fails`
 
+### Cancellation and recovery
+
+A dropped startup and a cancelled stalled query leave no socket behind. The same client configuration can complete the next independent operation.
+
+Tests: `pg::tests::cancelled_query_closes_socket_and_next_operation_reconnects`
+
 ### Reconnecting writes log connection failures and return without stopping the loop
 
 Tests: `pg::tests::reconnecting_writer_ignores_connect_failures_before_a_session_exists`
@@ -348,11 +354,15 @@ Tests: `http::tests::heating_handback_invalid_json_is_not_success`
 
 ## Config loading
 
-### Missing TOML uses built-in DHW defaults and PostgreSQL hostname
+### Missing TOML uses built-in DHW defaults and loopback PostgreSQL
 
 Tests: `config::tests::missing_config_file_falls_back_to_built_in_defaults`
 
-### Required DHW fields alone use default bounds and PostgreSQL hostname
+### Explicit remote database targets override the loopback default
+
+Tests: `config::tests::local_example_and_explicit_remote_database_targets`
+
+### Required DHW fields alone use default bounds and loopback PostgreSQL
 
 Tests: `config::tests::partial_config_uses_serde_defaults_for_sane_bounds`
 

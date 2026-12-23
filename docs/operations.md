@@ -10,7 +10,11 @@ The legacy InfluxDB path was retired; TimescaleDB remains active. See `docs/refe
 
 Use the [full dashboard hostname](http://pi5data.chidley.home:3030/); some phones omit the LAN search domain.
 
-At startup the hub reads **`/etc/z2m-hub.toml`**, not the [checkout copy](../z2m-hub.toml). Missing or invalid config falls back to built-in defaults. Check the startup log for effective capacity and database target. TOML sets DHW parameters and PostgreSQL host, port, database and user (default host `pi5data.chidley.home:5432`). Protocol endpoints, dashboard port and lighting rules are compiled in. The pinned `vendor/zigbee2mqtt` submodule is for reference only; builds do not require it.
+At startup the hub reads **`/etc/z2m-hub.toml`**, not the [checkout copy](../z2m-hub.toml). Missing or invalid config falls back to built-in defaults. Check the startup log for effective capacity and database target. TOML sets DHW parameters and PostgreSQL host, port, database and user (default `127.0.0.1:5432`; an explicit remote host and port take precedence). Protocol endpoints, dashboard port and lighting rules are compiled in. The pinned `vendor/zigbee2mqtt` submodule is for reference only; builds do not require it.
+
+On pi5data the database and ebusd are Docker-published host ports. Use `[database].host = "127.0.0.1"` for the local database. This is a separate installed-config change: a binary update alone leaves an explicit LAN address in effect. The hub connects directly to ebusd on 127.0.0.1:8888 and heating-mvp on 127.0.0.1:3031, not through an HTTP proxy. It has no MQTT client. Zigbee2MQTT on emonpi and meter delivery from emondhw still depend on the LAN.
+
+A database operation opens a fresh bounded session. Cancellation drops its socket; a failed checkpoint stays pending for the next tick. A reachable database does not imply fresh telemetry. Compare source times, not connection counts, and use fresh motion after a WebSocket reconnect to assess event delivery.
 
 From the development machine:
 

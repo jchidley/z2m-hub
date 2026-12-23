@@ -54,7 +54,7 @@ On timeout the service drops the socket and uses the existing five-second reconn
 
 ## eBUS
 
-Heat-pump control uses one TCP connection per command to ebusd on `localhost:8888`.
+Heat-pump control uses one TCP connection per command to ebusd on `127.0.0.1:8888`.
 
 The server writes `command + "\n"`, shuts down the write side, and reads until EOF. The code assumes ebusd remains line-based and request/response oriented. Commands used today include `read -f -c 700 HwcSFMode`, `read -f -c hmu Status01`, `read -f -c 700 HwcStorageTemp`, and `write -c 700 HwcSFMode load`.
 

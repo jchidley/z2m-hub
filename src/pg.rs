@@ -44,20 +44,8 @@ impl ReconnectingPg {
         Self { config }
     }
 
-    pub(crate) async fn connect(&self) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
-        let conn_str = self.config.to_connection_string();
-        let (client, connection) =
-            tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await?;
-        let host = self.config.host.clone();
-        let port = self.config.port;
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                error!("PostgreSQL connection error at {host}:{port}: {e}");
-            }
-        });
-        Ok(client)
-    }
-
+    // One session per operation. Poll the driver in the caller's scope:
+    // cancellation, shutdown and timeout drop the socket even on a stalled query.
     pub(crate) async fn with_timeout<T, F, Fut>(
         &self,
         f: F,
@@ -67,8 +55,18 @@ impl ReconnectingPg {
         Fut: std::future::Future<Output = Result<T, tokio_postgres::Error>>,
     {
         tokio::time::timeout(IO_TIMEOUT, async {
-            let client = self.connect().await?;
-            f(client).await
+            let (client, connection) =
+                tokio_postgres::connect(&self.config.to_connection_string(), tokio_postgres::NoTls)
+                    .await?;
+            let operation = f(client);
+            tokio::pin!(operation);
+            tokio::select! {
+                result = &mut operation => result,
+                closed = connection => {
+                    closed?;
+                    operation.await
+                }
+            }
         })
         .await
     }
@@ -77,26 +75,40 @@ impl ReconnectingPg {
 #[async_trait]
 impl PgAccess for ReconnectingPg {
     async fn query_f64(&self, query: &str) -> (f64, String) {
-        match self.connect().await {
-            Ok(client) => query_pg_f64(&client, query, &[]).await,
-            Err(e) => {
+        match self
+            .with_timeout(|client| async move { Ok(query_pg_f64(&client, query, &[]).await) })
+            .await
+        {
+            Ok(Ok(value)) => value,
+            Ok(Err(e)) => {
                 error!(
-                    "PostgreSQL connect error at {}:{}: {e}",
+                    "PostgreSQL read failed at {}:{}: {e}",
                     self.config.host, self.config.port
                 );
-                (0.0, String::new())
+                Default::default()
+            }
+            Err(_) => {
+                error!("PostgreSQL read timed out");
+                Default::default()
             }
         }
     }
 
     async fn write_dhw(&self, s: &DhwState) -> bool {
-        match self.connect().await {
-            Ok(client) => write_dhw_to_pg(&client, s).await,
-            Err(e) => {
+        match self
+            .with_timeout(|client| async move { Ok(write_dhw_to_pg(&client, s).await) })
+            .await
+        {
+            Ok(Ok(written)) => written,
+            Ok(Err(e)) => {
                 error!(
-                    "PostgreSQL connect error at {}:{}: {e}",
+                    "PostgreSQL write failed at {}:{}: {e}",
                     self.config.host, self.config.port
                 );
+                false
+            }
+            Err(_) => {
+                error!("PostgreSQL write timed out");
                 false
             }
         }
@@ -464,6 +476,55 @@ pub(crate) mod tests {
 
         assert_eq!(value, 0.0);
         assert_eq!(timestamp, "");
+    }
+
+    #[tokio::test]
+    async fn cancelled_query_closes_socket_and_next_operation_reconnects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pg = ReconnectingPg::new(DatabaseConfig {
+            port: listener.local_addr().unwrap().port(),
+            ..DatabaseConfig::default()
+        });
+        let (sent, stalled) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            // First connection dies at startup; second stalls with a query in flight.
+            drop(listener.accept().await.unwrap());
+            let mut signal = Some(sent);
+            for stall in [true, false] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let len = socket.read_u32().await.unwrap();
+                assert!((8..4096).contains(&len));
+                socket
+                    .read_exact(&mut vec![0; len as usize - 4])
+                    .await
+                    .unwrap();
+                socket
+                    .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                    .await
+                    .unwrap();
+                let mut query = [0; 6];
+                socket.read_exact(&mut query).await.unwrap();
+                assert_eq!(&query, b"Q\0\0\0\x05\0");
+                if stall {
+                    signal.take().unwrap().send(()).unwrap();
+                } else {
+                    socket.write_all(b"I\0\0\0\x04Z\0\0\0\x05I").await.unwrap();
+                }
+                assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+            }
+        });
+        let probe = || pg.with_timeout(|client| async move { client.simple_query("").await });
+        assert!(probe().await.unwrap().is_err());
+        tokio::select! {
+            result = probe() => panic!("stalled query returned: {result:?}"),
+            _ = stalled => {}
+        }
+        probe().await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

@@ -24,7 +24,7 @@ use lighting::AutomationState;
 use pg::ReconnectingPg;
 use z2m::{timer_loop, z2m_connection_loop, Z2mMessage, Z2M_WS_URL};
 
-const EBUSD_ADDR: &str = "localhost:8888";
+const EBUSD_ADDR: &str = "127.0.0.1:8888";
 const HEATING_MVP_URL: &str = "http://127.0.0.1:3031";
 
 #[tokio::main]
@@ -56,7 +56,10 @@ async fn main() {
     let app_state = AppState {
         ebusd_addr: EBUSD_ADDR.into(),
         heating_url: HEATING_MVP_URL.into(),
-        http_client: reqwest::Client::new(),
+        http_client: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("local heating client"),
         pg: pg.clone(),
         cmd_tx: cmd_tx.clone(),
         automation: automation_state.clone(),
