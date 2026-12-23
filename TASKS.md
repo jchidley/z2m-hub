@@ -2,15 +2,14 @@
 
 ## Engineering
 
-- [ ] Decide how cold delivery below the active-flow threshold should affect the estimate. Test the chosen rule before changing thermal caps.
-- [ ] Correlate PostgreSQL connection failures with database, host and ingestion logs. Start with Multical gaps on 2026-06-19 (01:27–19:37 UTC), 08-02 (8h38m) and 10-18 (7h59m). Failed attempts are not distinct outages; idle DHW writes are not a heartbeat.
+- [ ] Update `/etc/z2m-hub.toml` on `pi5data` from `host = "10.0.1.230"` to `host = "127.0.0.1"` (separate approved host-config change, coordinated with a post-charge release restart). See [services and configuration](docs/operations.md#services-and-configuration) and [staged release](docs/operations.md#staged-release).
+- [ ] Investigate why pi5data loses its Wi-Fi SSID and sometimes takes hours to reconnect. See the [host, database and ingestion correlation](docs/review-2026-12-23.md#connectivity).
+- [ ] Check for cold low-flow delivery while a positive estimate is visible. The [December review](docs/review-2026-12-23.md#hot-water) found no supporting case for changing thermal caps.
 
 ## Household verification
 
 - [ ] Verify [lighting](docs/lighting.md) at the **physical lamps**. Trigger from each sensor and extend from the other. Check wall and dashboard overrides: OFF must not strand the sibling; ON must time out. Confirm top landing stays independent.
-- [ ] Assess the 35 lx trial: compare unexplained ON transitions after skips with early OFFs after newly eligible 16–35 lx starts. Separate dashboard actions from inferred wall changes.
-- [ ] Verify that the hub reconnects and processes fresh motion after a real silent WebSocket interruption. Database activity alone does not demonstrate delivery.
-- [ ] Observe a natural full-charge crossover and completion at the 220 L setting. Check invalid storage and missing outlet readings when they occur, including persistence and display. Do not force a charge or inject faults on the live system.
+- [ ] Compare live pump hand-off, compressor history and the phone through a natural 220 L crossover. [Archived full checkpoints](docs/review-2026-12-23.md#hot-water) preceded compressor hand-off. Check invalid storage and missing outlet readings when they occur, including persistence and display. Do not force a charge or inject faults on the live system.
 - [ ] Obtain a [cold-inlet comparison](docs/calibration.md#before-changing-the-setting) before revisiting usable capacity.
 
-Next review starts (UTC): aggregate 2026-11-27 08:10; focused lighting 2026-12-02 15:39. Update each cutoff only for the scope actually reviewed.
+[Review through 2026-12-23 12:05 UTC](docs/review-2026-12-23.md) covers aggregate data, the 35 lx trial and two silent-stream recoveries. Both next reviews start at that cutoff. Update each cutoff only for the scope actually reviewed.

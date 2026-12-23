@@ -46,6 +46,12 @@ For an **authorized** release:
 3. Verify the running executable against the staged checksum, service status, Zigbee connection, dashboard and live API. Do not issue actuator commands as smoke tests.
 4. Replace the checkpoint below with the date, tested source including local changes, running hash, rollback location, checks and limitations.
 
+## Staged release
+
+2026-12-23 UTC: clean source `f5dac31`, ARM64 SHA-256 `7cffc28985b7ecbbcfd1ec105866f6b99bb3eea0e7f75eb245a5a3a77d2bb212`, verified at `/var/tmp/z2m-hub-f5dac31.77pJG03K/z2m-hub` on pi5data. Verified the backup at `/var/backups/z2m-hub/20261223T120701Z-pre-f5dac31.LknaWK6t/z2m-hub` against the running executable below. **Not installed**: at 12:11:19 UTC forced reads of `hmu RunDataStatuscode`, `hmu Status01` and `700 HwcSFMode` reported `Warm_Water_Compressor_active`, pump `hwc` and mode `load`. No restart scheduled.
+
+Follow-up checks: at 12:21:21 UTC the running executable and staged/backup checksums were unchanged, and the installed `/etc/z2m-hub.toml` explicitly set `host = "10.0.1.230"`. A read-only HTTP check at 12:30:39 UTC still showed active charging (`hwc_storage` 42.0°C, `sfmode=load`, `dhw_circuit_active=true`). Local `main` now includes commits beyond staged `f5dac31`; rebuild and restage when ready. Changing `/etc/z2m-hub.toml` from `10.0.1.230` to `127.0.0.1` is a separate approved host-config change required alongside a post-charge release.
+
 ## Last recorded release
 
 2026-12-02 15:46:05 UTC, pi5data: lighting changes tested locally on `17c8523` before commit. Running ARM64 SHA-256 `7270270f77c4e710f08daf561762c7670c07b0de6e4a5a9e88fdaed16459eb78`. The charge guard passed; the hub reconnected and served the dashboard and light state. A 42 lx skip confirmed the 35 lx gate, not physical switching. This is not a current host check.
