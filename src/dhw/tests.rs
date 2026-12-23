@@ -101,6 +101,70 @@ impl DhwState {
 }
 
 #[test]
+fn recovered_gap_replays_every_intermediate_row() {
+    let cfg = test_cfg();
+    let end = Utc::now();
+    let base = sample(end - TimeDelta::seconds(60), 1000., 46.);
+    let current = sample(end, 1000., 46.);
+    for age in [25, 26, 30, 60] {
+        for partial in [false, true] {
+            let mut s = DhwState::new(220.);
+            let now = end + TimeDelta::seconds(age);
+            apply_dhw_sample(&mut s, &cfg, Some(current), now, ChargeStatus::Idle, None);
+            s.install_gap(dhw_gap::test_gap(base, current, end, end, &cfg));
+            assert!(visible_dhw_range(&s, now).is_some());
+            let mut cold = sample(end + TimeDelta::seconds(2), 1000., 39.);
+            if partial {
+                cold.flow = None;
+            }
+            let warm = sample(now, 1000., 46.);
+            advance_intermediate_rows(
+                &mut s,
+                &cfg,
+                &[
+                    current,
+                    cold,
+                    warm,
+                    sample(now + TimeDelta::seconds(2), 1000., 46.),
+                ],
+            );
+            assert!(
+                matches!(s.quantity, Quantity::Unknown),
+                "age={age} partial={partial}"
+            );
+        }
+    }
+}
+
+#[test]
+fn intermediate_idle_rows_preserve_pre_draw_lower() {
+    let cfg = test_cfg();
+    let start = Utc::now();
+    let row = |sec, flow| MeterSample {
+        flow: Some(flow),
+        ..sample(start + TimeDelta::seconds(sec), 1000., 46.)
+    };
+    for (lower, expected) in [(41., 176.), (40.99, 148.)] {
+        let mut s = DhwState::new(177.);
+        s.set_point(row(0, 0.), 177.);
+        let tick = |s: &mut DhwState, m: MeterSample, temp| {
+            apply_dhw_sample(s, &cfg, Some(m), m.time, ChargeStatus::Idle, Some(wt(temp)));
+        };
+        tick(&mut s, row(2, 0.), 46.);
+        let latest = row(16, 360.);
+        advance_intermediate_rows(
+            &mut s,
+            &cfg,
+            &[row(4, 0.), row(6, 0.), row(11, 360.), latest],
+        );
+        tick(&mut s, latest, lower);
+        assert_eq!(s.quantity.litres(), Some(expected));
+        tick(&mut s, row(26, 360.), lower);
+        assert_eq!(s.quantity.litres(), Some(expected - 1.));
+    }
+}
+
+#[test]
 fn gap_visibility_tracks_each_live_to_archive_transition() {
     let cfg = test_cfg();
     let from = Utc::now();

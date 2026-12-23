@@ -50,6 +50,15 @@ impl Balance {
         }
     }
 
+    // Meter-only rows between polls are not failed probe observations.
+    // Preserve the pre-draw reference without dating it as a new reading.
+    pub(super) fn advance_intermediate(&mut self, sample: MeterSample, cfg: &DhwConfig) -> bool {
+        let previous = self.last_lower;
+        let accepted = self.advance(sample, None, cfg);
+        self.last_lower = previous;
+        accepted
+    }
+
     pub(super) fn advance(
         &mut self,
         sample: MeterSample,

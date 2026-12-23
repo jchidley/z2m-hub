@@ -2,7 +2,6 @@
 
 ## Engineering
 
-- [ ] Preserve the [lower-probe cap](docs/dhw.md#draws) across intermediate meter rows. Reproduce the loss before the last row and add a multi-row regression at the cap boundary.
 - [ ] Decide how cold delivery below the active-flow threshold should affect the estimate. Test the chosen rule before changing thermal caps.
 - [ ] Correlate PostgreSQL connection failures with database, host and ingestion logs. Start with Multical gaps on 2026-06-19 (01:27–19:37 UTC), 08-02 (8h38m) and 10-18 (7h59m). Failed attempts are not distinct outages; idle DHW writes are not a heartbeat.
 

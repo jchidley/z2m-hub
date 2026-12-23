@@ -342,25 +342,32 @@ fn invalidate_dhw(s: &mut DhwState, reason: &str) {
 }
 
 fn advance_intermediate_rows(s: &mut DhwState, cfg: &DhwConfig, rows: &[MeterSample]) -> bool {
-    let (Some(old), Some((_, earlier))) = (s.last_sample(), rows.split_last()) else {
+    let Some((_, earlier)) = rows.split_last() else {
+        return false;
+    };
+    // Register recovery accepts older samples and partial intermediate rows.
+    // Its cursor is independent of the point balance's freshness and validity.
+    if let Quantity::Gap(gap) = &mut s.quantity {
+        let from = gap.sample_time();
+        for &row in earlier.iter().filter(|row| row.time > from) {
+            if !gap.advance(row, None, cfg) {
+                s.clear_quantity();
+                break;
+            }
+        }
+        return false;
+    }
+    let Some(old) = s.last_sample() else {
         return false;
     };
     let mut write = false;
     for &raw in earlier.iter().filter(|m| m.time > old.time()) {
         let Some(m) = raw.validated() else {
-            if !matches!(s.quantity, Quantity::Gap(_)) {
-                invalidate_dhw(s, "intermediate meter sample broke continuity");
-                return s.pending_write;
-            }
-            if let Quantity::Gap(estimate) = &mut s.quantity {
-                if !estimate.advance(raw, None, cfg) {
-                    s.clear_quantity();
-                }
-            }
-            continue;
+            invalidate_dhw(s, "intermediate meter sample broke continuity");
+            return s.pending_write;
         };
         let p = s.last_sample().unwrap();
-        if !matches!(s.quantity, Quantity::Gap(_)) && !m.follows(p) {
+        if !m.follows(p) {
             invalidate_dhw(s, "intermediate meter sample broke continuity");
             return s.pending_write;
         }
@@ -371,7 +378,7 @@ fn advance_intermediate_rows(s: &mut DhwState, cfg: &DhwConfig, rows: &[MeterSam
         }
         if let Quantity::Known(b) = &mut s.quantity {
             let before = b.litres();
-            if !b.advance(raw, None, cfg) {
+            if !b.advance_intermediate(raw, cfg) {
                 invalidate_dhw(s, "intermediate meter sample rejected by draw balance");
                 return s.pending_write;
             }
@@ -383,13 +390,12 @@ fn advance_intermediate_rows(s: &mut DhwState, cfg: &DhwConfig, rows: &[MeterSam
             crossover: Some(b), ..
         } = &mut s.charge_phase
         {
-            if !b.advance(raw, None, cfg) {
+            if !b.advance_intermediate(raw, cfg) {
                 forget_charge(s);
             }
         }
         let still_supported = match &mut s.quantity {
             Quantity::Range(range) => range.still_supported_meter(m),
-            Quantity::Gap(estimate) => estimate.advance(raw, None, cfg),
             _ => true,
         };
         if !still_supported {

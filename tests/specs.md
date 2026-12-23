@@ -458,6 +458,18 @@ Switch pump and lower readings independently between available and unavailable, 
 
 Tests: `dhw::tests::gap_visibility_tracks_each_live_to_archive_transition`
 
+### Register cursor after recovery
+
+Replay cold intermediate readings, including missing flow, even when recovery used a sample too old for a point. Stop on contradiction before later warm rows.
+
+Tests: `dhw::tests::recovered_gap_replays_every_intermediate_row`
+
+### Pre-draw lower temperature between polls
+
+Idle meter-only rows before a draw preserve the lower baseline. Apply the cap strictly beyond the threshold, then debit from it.
+
+Tests: `dhw::tests::intermediate_idle_rows_preserve_pre_draw_lower`
+
 ## Real PostgreSQL integration
 
 Use a **disposable TimescaleDB on loopback**, never the service database. Seed `multical`, `dhw` and `dhw_capacity` with recent synthetic rows first. Set `Z2M_TEST_PG_URL` to the fixture URL with the single explicit host `127.0.0.1`, then run `cargo test --locked -- --ignored`. Do not load service credentials. Wrap every write test in a transaction and roll it back.
