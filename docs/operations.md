@@ -48,9 +48,9 @@ For an **authorized** release:
 
 ## Staged release
 
-2026-12-23 UTC: clean source `f5dac31`, ARM64 SHA-256 `7cffc28985b7ecbbcfd1ec105866f6b99bb3eea0e7f75eb245a5a3a77d2bb212`, verified at `/var/tmp/z2m-hub-f5dac31.77pJG03K/z2m-hub` on pi5data. Verified the backup at `/var/backups/z2m-hub/20261223T120701Z-pre-f5dac31.LknaWK6t/z2m-hub` against the running executable below. **Not installed**: at 12:11:19 UTC forced reads of `hmu RunDataStatuscode`, `hmu Status01` and `700 HwcSFMode` reported `Warm_Water_Compressor_active`, pump `hwc` and mode `load`. No restart scheduled.
+2026-12-23 UTC: clean source `ed818bc`, ARM64 SHA-256 `66f455bf9c1d92492960e3e166ba05fa89a9ba0b5725287aea03f17e1bea53f7`, verified (`ldd` clean) at `/var/tmp/z2m-hub-ed818bc.q0VZ8vIw/z2m-hub` on pi5data. Staged loopback config `/var/tmp/z2m-hub-ed818bc.q0VZ8vIw/z2m-hub.toml` (SHA-256 `052df63ad251bc6108b7b7991b7c3ef7fd91fcfbec5e9599fb6fc6e727220a96`) changes only `[database].host` from `"10.0.1.230"` to `"127.0.0.1"`. Verified rollback backups in `/var/backups/z2m-hub/20261223T120701Z-pre-f5dac31.LknaWK6t/`: `z2m-hub` (SHA-256 `7270270f77c4e710f08daf561762c7670c07b0de6e4a5a9e88fdaed16459eb78`) and `z2m-hub.toml` (SHA-256 `68ff136a265254cf6126c33192460dbb66a6a46f0772d71f2641b337d8a611c2`), matching the running executable and installed `/etc/z2m-hub.toml`.
 
-Follow-up checks: at 12:21:21 UTC the running executable and staged/backup checksums were unchanged, and the installed `/etc/z2m-hub.toml` explicitly set `host = "10.0.1.230"`. A read-only HTTP check at 12:30:39 UTC still showed active charging (`hwc_storage` 42.0°C, `sfmode=load`, `dhw_circuit_active=true`). Local `main` now includes commits beyond staged `f5dac31`; rebuild and restage when ready. Changing `/etc/z2m-hub.toml` from `10.0.1.230` to `127.0.0.1` is a separate approved host-config change required alongside a post-charge release.
+**Not installed**: at 13:16:15 UTC forced eBUS reads disagreed — `hmu RunDataStatuscode` reported `heat_compressor_active`, `hmu Status01` reported `30.0;25.0;-;-;-;on`, and `700 HwcSFMode` still reported `load`. No restart scheduled. Earlier staged `f5dac31` remains at `/var/tmp/z2m-hub-f5dac31.77pJG03K/z2m-hub` (SHA-256 `7cffc28985b7ecbbcfd1ec105866f6b99bb3eea0e7f75eb245a5a3a77d2bb212`, superseded by `ed818bc`).
 
 ## Last recorded release
 
